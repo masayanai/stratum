@@ -223,15 +223,8 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
             include_str!("../../../fixtures/pi/pi-session.jsonl"),
         ),
     ];
-    let path = root.join("index.sqlite");
-    let mut store = Store::open(&path)?;
-    for (adapter, log, text) in &logs {
-        std::fs::write(log, text)?;
-        store.sync_file(*adapter, log, false)?;
-    }
-    // Return the index to v4 with a count from the old rules.
-    store.db.execute_batch(
-        "DROP TRIGGER forget_direct;
+    let to_v5 = "DROP TRIGGER forget_child;
+         DROP TRIGGER forget_direct;
          DROP TRIGGER forget_wrapped;
          DROP TABLE launchers;
          DROP INDEX by_task;
@@ -241,23 +234,35 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
          ALTER TABLE invocations DROP COLUMN projects;
          ALTER TABLE invocations DROP COLUMN task;
          ALTER TABLE invocations DROP COLUMN pending;
-         ALTER TABLE invocations DROP COLUMN continues;
+         PRAGMA user_version = 5;";
+    let to_v4 = "ALTER TABLE invocations DROP COLUMN continues;
          ALTER TABLE invocations DROP COLUMN uncounted;
-         UPDATE sessions SET summary=json_set(summary,'$.subagent_count',9);
-         PRAGMA user_version = 4;",
-    )?;
-    drop(store);
-    let mut store = Store::open(&path)?;
-    for (adapter, log, text) in &logs {
-        // A live log can also have grown while the app was closed.
-        std::fs::write(log, format!("{text}\n"))?;
-        store.sync_file(*adapter, log, false)?;
-        let count: u32 = store.db.query_row(
-            "SELECT subagent_count FROM sessions WHERE source_path=?",
-            [log.to_str()],
-            |r| r.get(0),
+         PRAGMA user_version = 4;";
+    for steps in [&[to_v5][..], &[to_v5, to_v4]] {
+        let path = root.join(format!("index-{}.sqlite", steps.len()));
+        let mut store = Store::open(&path)?;
+        for (adapter, log, text) in &logs {
+            std::fs::write(log, text)?;
+            store.sync_file(*adapter, log, false)?;
+        }
+        store.db.execute_batch(&steps.concat())?;
+        store.db.execute(
+            "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',9)",
+            [],
         )?;
-        assert!(count < 9, "{}", log.display());
+        drop(store);
+        let mut store = Store::open(&path)?;
+        for (adapter, log, text) in &logs {
+            // A live log can also have grown while the app was closed.
+            std::fs::write(log, format!("{text}\n"))?;
+            store.sync_file(*adapter, log, false)?;
+            let count: u32 = store.db.query_row(
+                "SELECT subagent_count FROM sessions WHERE source_path=?",
+                [log.to_str()],
+                |r| r.get(0),
+            )?;
+            assert!(count < 9, "{}", log.display());
+        }
     }
     Ok(())
 }

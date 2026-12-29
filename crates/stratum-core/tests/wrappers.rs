@@ -505,3 +505,26 @@ fn removing_a_competing_call_restores_the_wrapped_link() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn deleting_the_linked_child_frees_the_call_for_another() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = Codex(dir.path().into());
+    let mut lead = parent("lead");
+    call(&mut lead, HOUR, LAUNCHER);
+    call(&mut lead, 2 * HOUR, RUN);
+    let path = dir.path().join("rollout-first.jsonl");
+    let mut first = child("first", 2 * HOUR + 1000, "jobs/one/wt");
+    first.summary.source_path = path.display().to_string();
+    let second = child("second", 2 * HOUR + 4000, "jobs/one/wt");
+    let mut store = Store::open(":memory:")?;
+    store.upsert_sessions(&[lead, first, second])?;
+    assert_eq!(store.get_lineage_tree("codex:first")?.edges.len(), 1);
+    assert!(store.get_lineage_tree("codex:second")?.edges.is_empty());
+    fs::write(&path, "")?;
+    store.sync_file(&adapter, &path, true)?;
+    // The next indexed session, related or not, completes the change.
+    store.upsert_sessions(&[parent("unrelated")])?;
+    assert_eq!(store.get_lineage_tree("codex:second")?.edges.len(), 1);
+    Ok(())
+}

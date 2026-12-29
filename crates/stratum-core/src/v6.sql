@@ -44,6 +44,10 @@ CREATE TRIGGER forget_wrapped AFTER DELETE ON invocations WHEN old.wrapped=1 BEG
     UPDATE invocations SET pending=1
         WHERE wrapped=1 AND start_ms<=old.end_ms+35000 AND end_ms>=old.start_ms-35000;
 END;
+-- A call whose child disappears may have started another one.
+CREATE TRIGGER forget_child BEFORE DELETE ON sessions BEGIN
+    UPDATE invocations SET pending=1 WHERE child_id=old.id AND wrapped=1;
+END;
 CREATE INDEX by_task ON invocations(parent_id,task,event_index) WHERE task IS NOT NULL;
 -- Reread local logs once, as in v5, to find these launches.
 UPDATE sources SET modified_ns=-1, file_id=0 WHERE path IN (

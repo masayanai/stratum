@@ -93,7 +93,17 @@ impl ShellCommand {
             return;
         }
         let (segments, documents) = segments(text);
+        // A subshell cannot change the directory of what follows it.
+        let mut outer = Vec::new();
         for segment in segments {
+            if segment == "(" {
+                outer.push(cwd.clone());
+                continue;
+            }
+            if segment == ")" {
+                cwd = outer.pop().unwrap_or(cwd);
+                continue;
+            }
             // POSIX shell splitting otherwise consumes separators in unquoted
             // Windows executables, cd arguments and --cwd paths.
             let segment =
@@ -228,11 +238,13 @@ impl ShellCommand {
         };
         self.mention(cwd.as_deref());
         let (native_id, continues) = requested_id(harness, args);
+        let native_id = native_id.filter(|id| segment.contains(id));
+        let model = option(args, &["-m", "--model"]).filter(|name| segment.contains(name));
         self.launches.push(ShellLaunch {
             hint: SpawnHint {
                 harness,
                 cwd,
-                model: option(args, &["-m", "--model"]).map(str::to_owned),
+                model: model.map(str::to_owned),
                 // CLIs accept UUIDs in any case and log them in lowercase.
                 native_id: native_id.map(|id| match is_uuid(&id) {
                     true => id.to_ascii_lowercase(),
@@ -456,7 +468,8 @@ fn segments(text: &str) -> (Vec<String>, Vec<String>) {
                 rest = &next[next.find(')').map_or(next.len(), |end| end + 1)..];
                 continue;
             }
-            ';' | '&' | '|' | '(' | ')' => out.push(String::new()),
+            '(' | ')' => out.extend([c.to_string(), String::new()]),
+            ';' | '&' | '|' => out.push(String::new()),
             _ => current.push(c),
         }
         rest = next;
@@ -763,6 +776,23 @@ mod tests {
     }
 
     #[test]
+    fn a_subshell_keeps_its_directory_to_itself() {
+        for (text, dir) in [
+            ("(cd ../other && echo ready); codex exec -", "/work/app"),
+            ("x=$(cd ../other; pwd); codex exec -", "/work/app"),
+            ("(cd ../other; (cd x); codex exec -)", "/work/other"),
+            ("cd ../other; (true); codex exec -", "/work/other"),
+            (
+                "case a in a) cd ../other;; esac; codex exec -",
+                "/work/other",
+            ),
+        ] {
+            let found = read(text);
+            assert_eq!(found.launches[0].hint.cwd.as_deref(), Some(dir), "{text}");
+        }
+    }
+
+    #[test]
     fn joined_quotes_never_reveal_a_name_that_masking_missed() {
         for text in [
             "bash /srv/a/b/run-\"to\"ken.sh",
@@ -770,12 +800,14 @@ mod tests {
             "cd /srv/a/\"to\"ken && dispatch codex exec -",
             "codex exec -C /srv/a/\"to\"ken -",
             "MODE=/srv/a/\"to\"ken true",
+            "codex exec -m \"to\"ken -",
+            "dispatch opencode run -s \"to\"ken go",
         ] {
             let found = read(text);
             let stored = format!("{:?}{:?}{:?}", found.scripts, found.written, found.projects);
             assert!(!stored.contains("token"), "{stored}");
-            let dirs = found.launches.iter().filter_map(|l| l.hint.cwd.as_deref());
-            assert!(!dirs.into_iter().any(|dir| dir.contains("token")), "{text}");
+            let hints: Vec<_> = found.launches.iter().map(|l| &l.hint).collect();
+            assert!(!format!("{hints:?}").contains("token"), "{text}");
         }
         // Quotes around a whole name are common and harmless.
         assert_eq!(read("bash \"/srv/a/b/run.sh\"").scripts, ["run.sh"]);
