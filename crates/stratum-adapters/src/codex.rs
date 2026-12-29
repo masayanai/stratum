@@ -25,7 +25,17 @@ impl HarnessAdapter for Codex {
     }
 
     fn parse(&self, path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<ParseBatch> {
+        // A forked subagent's log opens with a copy of its parent's history.
+        let own = if previous
+            .first()
+            .is_none_or(|s| s.parent_session_id.is_some())
+        {
+            history_start(path)?
+        } else {
+            0
+        };
         read_log(path, offset, previous, |slot, mut row| {
+            let inherited = row["ordinal"].as_u64().is_some_and(|n| n < own);
             let Some(kind) = string(&row["type"]) else {
                 return;
             };
@@ -50,7 +60,19 @@ impl HarnessAdapter for Codex {
                             .or_else(|| string(&p["parent_thread_id"]))
                             .map(|id| format!("codex:{id}"));
                     touch(&mut s, timestamp(&p["timestamp"]).or(ts));
-                    *slot = Some(ParsedSession::new(s));
+                    let mut session = ParsedSession::new(s);
+                    // The parent's call only reports the last part of this path.
+                    if let Some(detail) = string(&p["agent_path"]) {
+                        push(
+                            &mut session,
+                            None,
+                            EventKind::SystemOrState {
+                                label: "agent-path".into(),
+                                detail,
+                            },
+                        );
+                    }
+                    *slot = Some(session);
                 }
                 "turn_context" | "response_item" | "event_msg" | "token_usage_record" => {
                     let Some(session) = slot else { return };
@@ -61,7 +83,7 @@ impl HarnessAdapter for Codex {
                                 session.summary.model = Some(redact::text(&model));
                             }
                         }
-                        "response_item" => response(session, ts, p),
+                        "response_item" => response(session, ts, p, inherited),
                         _ => state(&mut session.summary, p),
                     }
                 }
@@ -69,6 +91,20 @@ impl HarnessAdapter for Codex {
             }
         })
     }
+}
+
+/// The first ordinal that belongs to a forked subagent itself, or zero.
+fn history_start(path: &Path) -> Result<u64> {
+    ensure!(
+        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+        "unsafe session file"
+    );
+    let mut line = Vec::new();
+    BufReader::new(File::open(path)?).read_until(b'\n', &mut line)?;
+    let row = serde_json::from_slice::<Value>(&line).unwrap_or_default();
+    Ok(row["payload"]["subagent_history_start_ordinal"]
+        .as_u64()
+        .unwrap_or_default())
 }
 
 // event_msg mirrors conversation items. Only consume its lifecycle and usage metadata.
@@ -93,7 +129,7 @@ fn state(s: &mut SessionSummary, p: &Value) {
     }
 }
 
-fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value) {
+fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value, inherited: bool) {
     // Some rollout files contain just a compaction. Never index its opaque blob.
     if p["type"] == "compaction" {
         push(
@@ -117,7 +153,7 @@ fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value) {
         p["arguments"] = args;
     }
     redact::value(p);
-    let event = match p["type"].as_str() {
+    let mut event = match p["type"].as_str() {
         Some("message") => {
             let content = content(&p["content"]);
             if content.is_empty() {
@@ -171,6 +207,11 @@ fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value) {
         }
         _ => return,
     };
+    if let EventKind::ToolCall { category, .. } = &mut event {
+        if inherited && *category == ToolCategory::Subagent {
+            *category = ToolCategory::Other;
+        }
+    }
     if session.summary.status == SessionStatus::Unknown
         || matches!(
             event,

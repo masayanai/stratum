@@ -1,0 +1,31 @@
+-- 1: a script or another command runs the launch, possibly in another directory.
+ALTER TABLE invocations ADD COLUMN wrapped INTEGER NOT NULL DEFAULT 0;
+-- JSON array of the project directories that a wrapped call runs in or mentions.
+ALTER TABLE invocations ADD COLUMN projects TEXT;
+-- Codex names a subagent after this argument instead of reporting its ID.
+ALTER TABLE invocations ADD COLUMN task TEXT;
+-- Wrapped calls and scripts that have not been matched since they last changed.
+ALTER TABLE invocations ADD COLUMN pending INTEGER NOT NULL DEFAULT 1;
+-- What a shell call (name IS NULL) or a script written in a transcript starts:
+-- a harness or another script. Only file names are kept, never script text.
+CREATE TABLE launchers (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    event_index INTEGER,
+    name TEXT,
+    target TEXT,
+    runs TEXT,
+    pending INTEGER NOT NULL DEFAULT 1,
+    CHECK ((name IS NULL) = (event_index IS NOT NULL)),
+    CHECK ((target IS NULL) = (runs IS NOT NULL))
+);
+CREATE INDEX by_launcher ON launchers(session_id, event_index);
+CREATE INDEX by_script ON launchers(name) WHERE name IS NOT NULL;
+CREATE INDEX by_run ON launchers(runs) WHERE runs IS NOT NULL;
+CREATE INDEX pending_scripts ON launchers(name) WHERE pending=1 AND name IS NOT NULL;
+CREATE INDEX wrapped_calls ON invocations(start_ms) WHERE wrapped=1;
+CREATE INDEX pending_calls ON invocations(parent_id) WHERE wrapped=1 AND pending=1;
+-- Reread local logs once, as in v5, to find these launches.
+UPDATE sources SET modified_ns=-1, file_id=0 WHERE path IN (
+    SELECT source_path FROM sessions WHERE source_kind='local'
+);
+PRAGMA user_version = 6;

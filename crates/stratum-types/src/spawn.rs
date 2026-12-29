@@ -1,9 +1,10 @@
 //! Shared shell invocation detection for adapter hints and indexed lineage.
-use crate::{normalize_cwd, HarnessKind, SpawnHint};
+use crate::{normalize_cwd, project_key, HarnessKind, SpawnHint};
 use serde_json::Value;
 
 impl SpawnHint {
     /// Parse a shell string or an argv array without evaluating the command.
+    /// Launches that another command runs are not reported here.
     pub fn from_shell(
         command: Option<&str>,
         arguments: &Value,
@@ -17,9 +18,34 @@ impl SpawnHint {
 pub struct ShellLaunch {
     pub hint: SpawnHint,
     pub continues: Continues,
+    /// Another command receives the launch as arguments and may run it elsewhere.
+    pub wrapped: bool,
 }
 
 impl ShellLaunch {
+    /// The first launch that the shell runs itself.
+    pub fn parse(command: Option<&str>, arguments: &Value, base: Option<&str>) -> Option<Self> {
+        ShellCommand::parse(command, arguments, base)?
+            .launches
+            .into_iter()
+            .find(|launch| !launch.wrapped)
+    }
+}
+
+/// What a shell command starts, as far as its text shows. Nothing is evaluated,
+/// and files that it names are never opened.
+#[derive(Default)]
+pub struct ShellCommand {
+    pub launches: Vec<ShellLaunch>,
+    /// File names of the shell scripts it runs.
+    pub scripts: Vec<String>,
+    /// File names and text of the shell scripts it writes with here-documents.
+    pub written: Vec<(String, String)>,
+    /// Project directories that it runs in or mentions.
+    pub projects: Vec<String>,
+}
+
+impl ShellCommand {
     pub fn parse(command: Option<&str>, arguments: &Value, base: Option<&str>) -> Option<Self> {
         let cwd = arguments["workdir"]
             .as_str()
@@ -32,8 +58,411 @@ impl ShellLaunch {
         let cmd = command
             .or_else(|| value.and_then(Value::as_str))
             .or(argv.as_deref())?;
-        headless(cmd, normalize_cwd(base, cwd))
+        Some(Self::from_text(cmd, normalize_cwd(base, cwd)))
     }
+
+    /// Parse the text of a script or command that starts in `cwd`.
+    pub fn from_text(text: &str, cwd: Option<String>) -> Self {
+        let mut found = Self::default();
+        found.mention(cwd.as_deref());
+        found.walk(text, cwd, 0);
+        found
+    }
+
+    fn mention(&mut self, path: Option<&str>) {
+        if let Some(root) = path.and_then(project_root) {
+            if !self.projects.contains(&root) {
+                self.projects.push(root);
+            }
+        }
+    }
+
+    fn run_script(&mut self, path: &str, cwd: Option<&str>) {
+        let name = file_name(path);
+        if !name.is_empty() && !name.contains(['$', '*', '`']) {
+            if !self.scripts.iter().any(|s| s == name) {
+                self.scripts.push(name.into());
+            }
+            self.mention(normalize_cwd(cwd, path).as_deref());
+        }
+    }
+
+    fn walk(&mut self, text: &str, mut cwd: Option<String>, depth: usize) {
+        if depth > MAX_NESTING {
+            return;
+        }
+        let (segments, documents) = segments(text);
+        for segment in segments {
+            // POSIX shell splitting otherwise consumes separators in unquoted
+            // Windows executables, cd arguments and --cwd paths.
+            let segment =
+                if segment.contains(r":\") || segment.contains(r"..\") || segment.contains(r"\\?\")
+                {
+                    segment.replace('\\', "/")
+                } else {
+                    segment
+                };
+            let Ok(words) = shell_words::split(&segment) else {
+                continue;
+            };
+            for word in &words {
+                for part in std::iter::once(word.as_str()).chain(word.split('=').skip(1)) {
+                    if let Some(path) = absolute(part) {
+                        self.mention(normalize_cwd(None, &path).as_deref());
+                    }
+                }
+            }
+            let document = words
+                .iter()
+                .find_map(|w| w.strip_prefix(DOCUMENT)?.parse::<usize>().ok())
+                .and_then(|i| documents.get(i));
+            let mut args = words.as_slice();
+            // Skip what precedes the command: keywords, assignments, and
+            // programs that run the rest of their arguments in place.
+            while let Some(word) = args.first() {
+                if matches!(
+                    word.as_str(),
+                    "if" | "then"
+                        | "else"
+                        | "elif"
+                        | "do"
+                        | "while"
+                        | "until"
+                        | "!"
+                        | "{"
+                        | "}"
+                        | "time"
+                        | "command"
+                        | "exec"
+                        | "[REDACTED]"
+                ) {
+                    args = &args[1..];
+                } else if RUNNERS.contains(&program(word)) {
+                    let next = args[1..].iter().position(|w| {
+                        let name = program(w);
+                        RUNNERS.contains(&name)
+                            || SHELLS.contains(&name)
+                            || HARNESSES.contains(&name)
+                            || is_script(w)
+                    });
+                    args = next.map_or(&[], |next| &args[next + 1..]);
+                } else if word.contains('=') && !word.starts_with('-') {
+                    // `out=$(...)` runs its substitution.
+                    if let Some(inner) = word
+                        .split_once("$(")
+                        .and_then(|(_, rest)| rest.rsplit_once(')'))
+                    {
+                        self.walk(inner.0, cwd.clone(), depth + 1);
+                    }
+                    args = &args[1..];
+                } else {
+                    break;
+                }
+            }
+            let Some((word, args)) = args.split_first() else {
+                continue;
+            };
+            let exe = program(word);
+            if exe == "cat" || exe == "tee" {
+                if let (Some(text), Some(path)) = (document, written_path(exe, args)) {
+                    self.written.push((file_name(path).into(), text.clone()));
+                }
+                continue;
+            }
+            if exe == "cd" {
+                let Some(dir) = args.iter().rfind(|s| !s.starts_with('-')) else {
+                    continue;
+                };
+                let dir = home_variable(dir);
+                cwd = normalize_cwd(cwd.as_deref(), &dir);
+                self.mention(cwd.as_deref());
+                continue;
+            }
+            if SHELLS.contains(&exe) {
+                if args
+                    .first()
+                    .is_some_and(|s| s.starts_with('-') && s.ends_with('c'))
+                {
+                    if let Some(inner) = args.get(1) {
+                        self.walk(inner, cwd.clone(), depth + 1);
+                    }
+                } else if let Some(path) = args
+                    .iter()
+                    .find(|s| !s.starts_with(['-', '<', '>', '+']) && !s.starts_with(DOCUMENT))
+                {
+                    self.run_script(path, cwd.as_deref());
+                } else if let Some(text) = document {
+                    self.walk(text, cwd.clone(), depth + 1);
+                }
+                continue;
+            }
+            if is_script(word) {
+                self.run_script(word, cwd.as_deref());
+                continue;
+            }
+            if let Some(harness) = headless(exe, args) {
+                self.launch(harness, args, cwd.as_deref(), false);
+            } else if !HARNESSES.contains(&exe) && !INERT.contains(&exe) {
+                // `dispatch reviewer codex exec ...` passes a whole command on.
+                let passed = (0..args.len()).find_map(|at| {
+                    let rest = &args[at + 1..];
+                    Some((headless(program(&args[at]), rest)?, rest))
+                });
+                if let Some((harness, rest)) = passed {
+                    self.launch(harness, rest, cwd.as_deref(), true);
+                }
+            }
+        }
+    }
+
+    fn launch(&mut self, harness: HarnessKind, args: &[String], cwd: Option<&str>, wrapped: bool) {
+        if asks_for_help(args) {
+            return;
+        }
+        let dir = option(args, &["-C", "--cd", "--cwd", "--dir"]);
+        let cwd = match dir {
+            Some(dir) => normalize_cwd(cwd, dir),
+            None => cwd.map(str::to_owned),
+        };
+        self.mention(cwd.as_deref());
+        let (native_id, continues) = requested_id(harness, args);
+        self.launches.push(ShellLaunch {
+            hint: SpawnHint {
+                harness,
+                cwd,
+                model: option(args, &["-m", "--model"]).map(str::to_owned),
+                // CLIs accept UUIDs in any case and log them in lowercase.
+                native_id: native_id.map(|id| match is_uuid(&id) {
+                    true => id.to_ascii_lowercase(),
+                    false => id.to_owned(),
+                }),
+                prompt: None,
+            },
+            continues,
+            wrapped,
+        });
+    }
+}
+
+const MAX_NESTING: usize = 8;
+// Marks where a here-document was. Control characters never start a real word.
+const DOCUMENT: &str = "\u{1}";
+const HARNESSES: &[&str] = &["codex", "claude", "opencode", "pi", "dsh"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "source", "."];
+/// Programs that run their arguments in the same directory.
+const RUNNERS: &[&str] = &[
+    "env",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "setsid",
+    "stdbuf",
+    "sudo",
+    "caffeinate",
+];
+/// Commands whose arguments are text or patterns, not a command to run.
+const INERT: &[&str] = &[
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "git", "gh", "sed", "awk", "find",
+    "ls", "man", "which", "type", "whereis", "test", "[", "[[", "for", "case", "function",
+    "export", "alias", "set", "local", "read", "kill", "pkill", "pgrep", "ps", "ssh", "docker",
+    "podman", "head", "tail", "less", "jq", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ln",
+    "brew", "apt", "npm", "pnpm", "cargo", "pip", "uv",
+];
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn program(word: &str) -> &str {
+    let name = file_name(word);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+pub fn is_script(path: &str) -> bool {
+    [".sh", ".bash", ".zsh"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+fn home_variable(path: &str) -> String {
+    for home in ["$HOME", "${HOME}"] {
+        if let Some(rest) = path.strip_prefix(home) {
+            if rest.is_empty() || rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    path.into()
+}
+
+fn absolute(word: &str) -> Option<String> {
+    let path = home_variable(word.trim_start_matches(['<', '>']));
+    (path.starts_with('/') || path.starts_with("~/") || path.get(1..3) == Some(":/"))
+        .then_some(path)
+}
+
+fn written_path<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
+    let redirect = args.iter().enumerate().find_map(|(i, arg)| {
+        let rest = arg.strip_prefix('>')?.trim_start_matches(['>', '|']);
+        if rest.is_empty() {
+            args.get(i + 1).map(String::as_str)
+        } else {
+            Some(rest)
+        }
+    });
+    let operand = || {
+        args.iter()
+            .map(String::as_str)
+            .find(|s| !s.starts_with(['-', '<', '>']) && !s.starts_with(DOCUMENT))
+    };
+    match exe {
+        "tee" => operand(),
+        _ => redirect,
+    }
+}
+
+/// The directory that identifies a project: two levels below a home directory or
+/// a mount point, such as `~/work/app`. Shorter paths are shared by unrelated work.
+pub fn project_root(path: &str) -> Option<String> {
+    let path = project_key(path);
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let drive = usize::from(parts.first().is_some_and(|s| s.ends_with(':')));
+    let shared = match parts.get(drive..)? {
+        [home, _, ..]
+            if home.eq_ignore_ascii_case("home") || home.eq_ignore_ascii_case("users") =>
+        {
+            2
+        }
+        ["root" | "tmp" | "mnt" | "media" | "Volumes" | "opt" | "srv" | "var", ..] => 1,
+        _ if path.starts_with("//") => 2,
+        _ => 0,
+    };
+    let root = parts.get(..drive + shared + 2)?;
+    if root.iter().any(|s| s.contains(['$', '*', '{', '`'])) {
+        return None;
+    }
+    let prefix = &path[..path.len() - path.trim_start_matches('/').len()];
+    Some(format!("{prefix}{}", root.join("/")))
+}
+
+/// Split at operators outside quotes. In particular, quoted examples in
+/// echo/printf and prompt strings must never become an invocation. Comments are
+/// dropped, and here-documents are returned separately.
+fn segments(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut out = vec![String::new()];
+    let mut documents: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut quote = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let current = out.last_mut().unwrap();
+        let next = &rest[c.len_utf8()..];
+        if c == '\\' && quote != Some('\'') {
+            // A continued line is one command.
+            if let Some(joined) = next.strip_prefix("\r\n").or(next.strip_prefix('\n')) {
+                current.push(' ');
+                rest = joined;
+                continue;
+            }
+            current.push(c);
+            rest = next;
+            if let Some(escaped) = next.chars().next() {
+                current.push(escaped);
+                rest = &next[escaped.len_utf8()..];
+            }
+            continue;
+        }
+        if quote.is_some() || matches!(c, '\'' | '"') {
+            if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(c);
+            }
+            current.push(c);
+            rest = next;
+            continue;
+        }
+        let word_start = current.is_empty() || current.ends_with(char::is_whitespace);
+        if c == '#' && word_start {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            continue;
+        }
+        if let Some(string) = rest.strip_prefix("<<<") {
+            current.push_str(" <<< ");
+            rest = string;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<<") {
+            if let Some((word, dash, after)) = delimiter(after) {
+                current.push_str(&format!(" {DOCUMENT}{} ", documents.len() + pending.len()));
+                pending.push((word, dash));
+                rest = after;
+                continue;
+            }
+        }
+        match c {
+            '\n' => {
+                rest = next;
+                for (word, dash) in pending.drain(..) {
+                    let (body, after) = here_document(rest, &word, dash);
+                    documents.push(body.into());
+                    rest = after;
+                }
+                out.push(String::new());
+                continue;
+            }
+            // `2>&1` and `&>file` redirect. They do not end the command.
+            '&' if current.ends_with('>') || next.starts_with('>') => current.push(c),
+            // An array only holds words.
+            '(' if current.ends_with('=') => {
+                rest = &next[next.find(')').map_or(next.len(), |end| end + 1)..];
+                continue;
+            }
+            ';' | '&' | '|' | '(' | ')' => out.push(String::new()),
+            _ => current.push(c),
+        }
+        rest = next;
+    }
+    out.retain(|s| !s.trim().is_empty());
+    (out, documents)
+}
+
+/// The word after `<<`, whether it strips tabs, and the text that follows.
+fn delimiter(text: &str) -> Option<(String, bool, &str)> {
+    let (dash, text) = match text.strip_prefix('-') {
+        Some(text) => (true, text),
+        None => (false, text),
+    };
+    let text = text.trim_start_matches([' ', '\t']);
+    let end = text
+        .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')'))
+        .unwrap_or(text.len());
+    let word: String = text[..end]
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    // `1 << 2` is arithmetic.
+    (word.starts_with(|c: char| c.is_alphabetic() || c == '_')).then(|| (word, dash, &text[end..]))
+}
+
+/// Split at the closing line. A document without one, as in a clipped log, runs to
+/// the end of the text, exactly as a shell would read it.
+fn here_document<'a>(text: &'a str, word: &str, dash: bool) -> (&'a str, &'a str) {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let end = line.trim_end_matches(['\r', '\n']);
+        let end = if dash {
+            end.trim_start_matches('\t')
+        } else {
+            end
+        };
+        if end == word {
+            return (&text[..at], &text[at + line.len()..]);
+        }
+        at += line.len();
+    }
+    (text, "")
 }
 
 fn option<'a>(args: &'a [String], keys: &[&str]) -> Option<&'a str> {
@@ -182,94 +611,167 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
     (id, continues)
 }
 
-fn headless(cmd: &str, mut cwd: Option<String>) -> Option<ShellLaunch> {
-    // Split operators only outside quotes. In particular, quoted examples in
-    // echo/printf and prompt strings must never become an invocation.
-    let mut quote = None;
-    let mut escaped = false;
-    for segment in cmd.split(|c| {
-        if escaped {
-            escaped = false;
-            return false;
+fn headless(exe: &str, args: &[String]) -> Option<HarnessKind> {
+    let has = |flag: &str| args.iter().any(|s| s == flag);
+    Some(match exe {
+        "codex" if has("exec") => HarnessKind::Codex,
+        "claude" if has("-p") || has("--print") => HarnessKind::ClaudeCode,
+        "opencode" if has("run") => HarnessKind::OpenCode,
+        "pi" if has("-p") || has("--print") || option(args, &["--mode"]) == Some("json") => {
+            HarnessKind::Pi
         }
-        if c == '\\' && quote != Some('\'') {
-            escaped = true;
-            return false;
-        }
-        if Some(c) == quote {
-            quote = None;
-        } else if quote.is_none() && matches!(c, '\'' | '"') {
-            quote = Some(c);
-        }
-        quote.is_none() && matches!(c, ';' | '&' | '|' | '\n')
-    }) {
-        // POSIX shell splitting otherwise consumes separators in unquoted
-        // Windows executables, cd arguments and --cwd paths.
-        let windows;
-        let segment =
-            if segment.contains(r":\") || segment.contains(r"..\") || segment.contains(r"\\?\") {
-                windows = segment.replace('\\', "/");
-                &windows
-            } else {
-                segment
-            };
-        let words = shell_words::split(segment).ok()?;
-        let mut args = words.as_slice();
-        while args.first().is_some_and(|w| {
-            matches!(w.as_str(), "env" | "command" | "exec" | "[REDACTED]") || w.contains('=')
-        }) {
-            args = &args[1..];
-        }
-        let Some((exe, args)) = args.split_first() else {
-            continue;
-        };
-        let exe = exe.rsplit(['/', '\\']).next()?;
-        let exe = exe.strip_suffix(".exe").unwrap_or(exe);
-        let has = |flag: &str| args.iter().any(|s| s == flag);
-        let harness = match exe {
-            "cd" => {
-                cwd = normalize_cwd(cwd.as_deref(), args.last()?);
-                continue;
-            }
-            "sh" | "bash" | "zsh"
-                if args
-                    .first()
-                    .is_some_and(|s| s.starts_with('-') && s.ends_with('c')) =>
-            {
-                return headless(args.get(1)?, cwd);
-            }
-            "codex" if has("exec") => HarnessKind::Codex,
-            "claude" if has("-p") || has("--print") => HarnessKind::ClaudeCode,
-            "opencode" if has("run") => HarnessKind::OpenCode,
-            "pi" if has("-p") || has("--print") || option(args, &["--mode"]) == Some("json") => {
-                HarnessKind::Pi
-            }
-            "dsh" if option(args, &["--profile"]) == Some("headless") => {
-                HarnessKind::DeepseekHarness
-            }
-            _ => continue,
-        };
-        if asks_for_help(args) {
-            continue;
-        }
-        if let Some(dir) = option(args, &["-C", "--cd", "--cwd", "--dir"]) {
-            cwd = normalize_cwd(cwd.as_deref(), dir);
-        }
-        let (native_id, continues) = requested_id(harness, args);
-        return Some(ShellLaunch {
-            hint: SpawnHint {
-                harness,
-                cwd,
-                model: option(args, &["-m", "--model"]).map(str::to_owned),
-                // CLIs accept UUIDs in any case and log them in lowercase.
-                native_id: native_id.map(|id| match is_uuid(&id) {
-                    true => id.to_ascii_lowercase(),
-                    false => id.to_owned(),
-                }),
-                prompt: None,
-            },
-            continues,
-        });
+        "dsh" if option(args, &["--profile"]) == Some("headless") => HarnessKind::DeepseekHarness,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> ShellCommand {
+        ShellCommand::from_text(text, Some("/work/app".into()))
     }
-    None
+
+    fn launches(text: &str) -> Vec<(HarnessKind, bool)> {
+        read(text)
+            .launches
+            .iter()
+            .map(|l| (l.hint.harness, l.wrapped))
+            .collect()
+    }
+
+    #[test]
+    fn finds_launches_behind_prefixes_and_inside_compound_commands() {
+        for text in [
+            "timeout 600 codex exec -",
+            "timeout -k 5 600 nohup codex exec - > out.txt 2>&1 &",
+            "nice -n 10 env -u TOKEN MODE=1 codex exec -",
+            "(cd sub && codex exec - < brief.md)",
+            "if codex exec -; then echo ok; fi",
+            "out=$(codex exec --json -)",
+            "out=\"$(codex exec --json -)\"",
+            "codex \\\n  exec \\\n  --json -",
+            "# don't stop here\ncodex exec -",
+            "echo \"it's\" # it's\ncodex exec -",
+            "bash <<'EOF'\ncodex exec -\nEOF",
+            "bash -c 'timeout 5 codex exec -'",
+        ] {
+            assert_eq!(launches(text), [(HarnessKind::Codex, false)], "{text}");
+        }
+    }
+
+    #[test]
+    fn finds_launches_passed_to_another_command() {
+        for text in [
+            "dispatch reviewer codex codex exec --sandbox read-only -",
+            "(unset -v TOKEN && dispatch reviewer codex codex exec \\\n --sandbox read-only - < \"$BRIEF\")",
+            "python3 launcher.py --for x -- codex exec -",
+        ] {
+            assert_eq!(launches(text), [(HarnessKind::Codex, true)], "{text}");
+            // The adapters only count launches that the shell runs itself.
+            assert!(SpawnHint::from_shell(Some(text), &Value::Null, None).is_none());
+        }
+        assert_eq!(
+            launches("dispatch claude -p go"),
+            [(HarnessKind::ClaudeCode, true)]
+        );
+    }
+
+    #[test]
+    fn text_about_launches_is_not_a_launch() {
+        for text in [
+            "echo codex exec",
+            "grep -rn codex exec .",
+            "git log --grep codex exec",
+            "pkill -f codex exec",
+            "ARGS=(codex exec --json)",
+            "dispatch codex exec --help",
+            "dispatch 'codex exec'",
+            "cat > run.sh <<'EOF'\ncodex exec -\nEOF",
+            "cat > notes.md <<EOF\ncodex exec -\nclaude -p\nEOF\nls",
+            "cat <<-END > run.sh\n\tcodex exec -\n\tEND\ntrue",
+            "echo $((1 << 2)); ls",
+            "# codex exec -",
+        ] {
+            assert_eq!(launches(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn separates_scripts_that_are_run_from_those_written_or_read() {
+        let text = concat!(
+            "cat > /home/me/jobs/one/run-a.sh <<'EOF'\ncodex exec -\nEOF\n",
+            "tee run-b.sh <<EOF >/dev/null\nclaude -p\nEOF\n",
+            "cat run-c.sh; chmod +x run-d.sh\n",
+            "bash /home/me/jobs/one/run-a.sh c1 && ./run-e.sh; source lib/env.sh\n",
+            "nohup ~/jobs/one/run-f.sh & bash $DIR/run-g.sh; bash run-$i.sh; bash -x run-h.sh"
+        );
+        let found = read(text);
+        assert_eq!(
+            found.scripts,
+            ["run-a.sh", "run-e.sh", "env.sh", "run-f.sh", "run-g.sh", "run-h.sh"]
+        );
+        assert_eq!(
+            found.written,
+            [
+                ("run-a.sh".into(), "codex exec -\n".into()),
+                ("run-b.sh".into(), "claude -p\n".into())
+            ]
+        );
+        assert!(found.launches.is_empty());
+    }
+
+    #[test]
+    fn projects_need_two_levels_below_shared_directories() {
+        for (path, root) in [
+            ("/home/me/jobs/one/wt/src", Some("/home/me/jobs/one")),
+            ("/Users/me/work/app", Some("/Users/me/work/app")),
+            ("C:/Users/me/work/app/src", Some("C:/Users/me/work/app")),
+            ("/tmp/session/build/x", Some("/tmp/session/build")),
+            ("/work/app/src", Some("/work/app")),
+            ("//host/share/work/app/src", Some("//host/share/work/app")),
+            ("/home/me/jobs/$NAME/wt", None),
+            ("/home/me/jobs", None),
+            ("/home/me", None),
+            ("/tmp/session", None),
+            ("/", None),
+            ("", None),
+        ] {
+            assert_eq!(project_root(path).as_deref(), root, "{path}");
+        }
+        let text = "J=/home/me/jobs/one; cd /srv/a/b && run --in=/home/me/jobs/two/x > /home/me/jobs/three/log";
+        let mut projects = read(text).projects;
+        projects.sort();
+        assert_eq!(
+            projects,
+            [
+                "/home/me/jobs/one",
+                "/home/me/jobs/three",
+                "/home/me/jobs/two",
+                "/srv/a/b",
+                "/work/app"
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_text_never_panics_or_hangs() {
+        let nested = "bash -c ".repeat(200);
+        let long = "x=$(".repeat(5000);
+        for text in [
+            "<<",
+            "<<EOF",
+            "a <<'",
+            "'",
+            "\\",
+            "((((",
+            "x=(",
+            "日本語 <<語\n",
+            &nested,
+            &long,
+        ] {
+            read(text);
+        }
+    }
 }

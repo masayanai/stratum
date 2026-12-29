@@ -1,5 +1,6 @@
 //! Index only spawning commands and captured identifiers. Never execute commands,
 //! read referenced files, or retain a second copy of the prompt for matching.
+use crate::wrappers;
 use anyhow::Result;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -34,8 +35,15 @@ pub(crate) fn record(
             category,
             spawn_hint,
             arguments_preview,
+            target_path,
             ..
         } => {
+            let arguments = || {
+                serde_json::from_str::<Value>(
+                    payload.arguments.as_deref().unwrap_or(arguments_preview),
+                )
+                .unwrap_or_default()
+            };
             let native = *category == ToolCategory::Subagent;
             let mut continues = Continues::Nothing;
             let hint = if native {
@@ -47,26 +55,41 @@ pub(crate) fn record(
                     prompt: None,
                 }
             } else if *category == ToolCategory::Shell {
-                let args = serde_json::from_str::<Value>(
-                    payload.arguments.as_deref().unwrap_or(arguments_preview),
-                )
-                .unwrap_or_default();
-                let Some(launch) = ShellLaunch::parse(command.as_deref(), &args, s.cwd.as_deref())
+                let Some(mut shell) =
+                    ShellCommand::parse(command.as_deref(), &arguments(), s.cwd.as_deref())
                 else {
                     return Ok(false);
                 };
+                for (path, text) in &shell.written {
+                    wrappers::record_script(tx, &s.id, path, text)?;
+                }
+                let Some(direct) = shell.launches.iter().position(|launch| !launch.wrapped) else {
+                    wrappers::record_call(tx, s, e, call_id, &shell)?;
+                    return Ok(false);
+                };
+                let launch = shell.launches.swap_remove(direct);
                 continues = launch.continues;
                 launch.hint
             } else {
+                if let (ToolCategory::FileEdit, Some(path)) = (category, target_path) {
+                    if is_script(path) {
+                        if let Some(text) = arguments()["content"].as_str() {
+                            wrappers::record_script(tx, &s.id, path, text)?;
+                        }
+                    }
+                }
                 return Ok(false);
             };
+            let task = (native && s.harness == HarnessKind::Codex)
+                .then(|| arguments()["task_name"].as_str().map(str::to_owned))
+                .flatten();
             let end = e
                 .timestamp_ms
                 .map(|t| t.saturating_add(e.duration_ms.unwrap_or_default().max(0)));
             tx.execute(
-                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured,continues)
-                VALUES(?1,?2,?3,json_extract(?4,'$'),?5,?6,?7,?8,?9,?10,?11)",
-                params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id,continues as i64])?;
+                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured,continues,task)
+                VALUES(?1,?2,?3,json_extract(?4,'$'),?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id,continues as i64,task])?;
         }
         EventKind::ToolResult {
             call_id,
@@ -112,7 +135,7 @@ pub(crate) fn record(
             // prints. Others may continue it under a new ID, which then has to
             // belong to a session that this call started.
             tx.execute(
-                "UPDATE invocations SET end_ms=coalesce(?1,end_ms),
+                "UPDATE invocations SET end_ms=coalesce(?1,end_ms), pending=1,
                     captured=CASE WHEN continues=?5 AND target='codex' THEN captured
                         ELSE coalesce(?2,captured) END,
                     continues=CASE WHEN continues=?5 AND target<>'codex'
@@ -133,7 +156,7 @@ pub(crate) fn record(
 }
 
 // Clocks and log writers can disagree slightly about when a child started.
-const EARLY_MS: i64 = 5000;
+pub(crate) const EARLY_MS: i64 = 5000;
 
 struct Invocation {
     parent: String,
@@ -147,6 +170,8 @@ struct Invocation {
     captured: Option<String>,
     continues: bool,
     uncounted: i64,
+    task: Option<String>,
+    child: Option<String>,
 }
 
 impl Invocation {
@@ -202,6 +227,30 @@ impl Invocation {
                     "session/thread ID"
                 }
             );
+            return Ok(Some(edge));
+        }
+        if let (true, Some(task)) = (self.native, &self.task) {
+            // A name can be reused, so take the last call before the child started.
+            let child = tx
+                .query_row(
+                    "SELECT min(s.id) FROM sessions s
+                 JOIN events e ON e.session_id=s.id AND e.event_index=0
+                 WHERE s.parent_id=?1 AND s.harness='codex' AND s.started_at_ms>=?4-?5
+                 AND e.preview ->> 'label'='agent-path'
+                 AND substr(e.preview ->> 'detail',-length(?3)-1)='/'||?3
+                 AND NOT EXISTS (SELECT 1 FROM invocations later
+                     WHERE later.parent_id=?1 AND later.task=?3 AND later.event_index>?2
+                     AND later.start_ms<=s.started_at_ms)
+                 HAVING count(*)=1",
+                    params![self.parent, self.index, task, self.start, EARLY_MS],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(child) = child else { return Ok(None) };
+            edge.child_session_id = child;
+            edge.evidence_reason =
+                "Codex agent path matched the parent session and task name".into();
             return Ok(Some(edge));
         }
         if self.native {
@@ -317,8 +366,8 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             SELECT id,harness,summary ->> 'native_id' AS native_id,source_path,rollout_path,started_at_ms,parent_id
             FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND source_kind='local'
          )
-         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,continues<>0,uncounted FROM invocations
-         WHERE rowid IN (
+         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,continues<>0,uncounted,task,child_id FROM invocations
+         WHERE wrapped=0 AND rowid IN (
             SELECT i.rowid FROM touched s JOIN invocations i ON i.parent_id=s.id
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.child_id=s.id
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.parent_id=s.parent_id AND i.native=1
@@ -344,14 +393,19 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
                 captured: r.get(8)?,
                 continues: r.get(9)?,
                 uncounted: r.get(10)?,
+                task: r.get(11)?,
+                child: r.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut touched = ids.to_vec();
     for call in calls {
-        let edge = call
-            .resolve(tx)?
-            .map(|edge| serde_json::to_string(&edge))
-            .transpose()?;
+        let edge = call.resolve(tx)?;
+        let child = edge.as_ref().map(|edge| edge.child_session_id.clone());
+        if child != call.child {
+            touched.extend(child.into_iter().chain(call.child.clone()));
+        }
+        let edge = edge.map(|edge| serde_json::to_string(&edge)).transpose()?;
         match (call.uncounted, edge.is_some()) {
             (1, true) => recount(tx, &call, 1)?,
             (2, false) => recount(tx, &call, -1)?,
@@ -362,5 +416,6 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             params![edge, call.parent, call.index],
         )?;
     }
-    Ok(())
+    // Wrapped launches only claim what no stronger link has claimed.
+    wrappers::resolve(tx, &touched)
 }
