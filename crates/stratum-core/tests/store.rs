@@ -731,6 +731,18 @@ fn a_resumed_session_may_be_older_whatever_else_the_command_prints() -> Result<(
         assert_eq!(edges.len(), usize::from(linked));
         assert!(edges.iter().all(|e| e.child_session_id == "claude:other"));
     }
+    // A fork gets a new ID, but its log can start with older, copied messages.
+    let mut store = Store::open(":memory:")?;
+    let mut parent = caller("opencode run --session ses_original --fork 'continue'");
+    parent.events.push(printed("\"sessionID\":\"ses_fork\""));
+    store.upsert_sessions(&[
+        parent,
+        candidate(HarnessKind::OpenCode, "ses_original", 1),
+        candidate(HarnessKind::OpenCode, "ses_fork", 1),
+    ])?;
+    let edges = store.get_lineage_tree("codex:parent")?.edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].child_session_id, "opencode:ses_fork");
     Ok(())
 }
 

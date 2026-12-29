@@ -171,6 +171,9 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
             return (created, Continues::Nothing);
         }
     }
+    if harness == HarnessKind::OpenCode && has(&["--fork"]) {
+        return (None, Continues::Any);
+    }
     let continues = match (id, resumes) {
         (Some(_), _) => Continues::Named,
         (None, true) => Continues::Any,

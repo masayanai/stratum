@@ -300,13 +300,22 @@ mod tests {
 
     #[test]
     fn only_spawning_tools_are_subagent_calls() {
-        for name in ["Agent", "Task", "spawn_agent", "subagent", "subagent_fork"] {
+        for name in [
+            "Agent",
+            "Task",
+            "spawn_agent",
+            "subagent",
+            "subagent_fork",
+            "mcp__helpers__spawn_subagent",
+        ] {
             assert_eq!(util::tool_category(name), ToolCategory::Subagent, "{name}");
         }
         for name in [
             "SubagentHandback",
             "get_command_or_subagent_output",
             "stop_subagent",
+            "mcp__helpers__stop_subagent",
+            "mcp__todo__task",
             "TaskOutput",
         ] {
             assert_ne!(util::tool_category(name), ToolCategory::Subagent, "{name}");
