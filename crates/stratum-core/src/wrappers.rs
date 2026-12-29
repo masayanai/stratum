@@ -212,12 +212,10 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             && [&child.native_id, &child.source, &child.rollout].contains(&&call.captured)
     };
     let exact = calls.iter().any(named);
-    calls.retain(|call| {
-        if exact {
-            named(call)
-        } else {
-            call.project.is_some()
-        }
+    // A printed ID rules out every other child, even before that child arrives.
+    calls.retain(|call| match exact {
+        true => named(call),
+        false => call.captured.is_none() && call.project.is_some(),
     });
     if calls.iter().any(|call| call.parent != calls[0].parent) {
         return Ok(None);

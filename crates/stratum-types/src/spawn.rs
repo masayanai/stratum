@@ -77,9 +77,10 @@ impl ShellCommand {
         }
     }
 
-    fn run_script(&mut self, path: &str, cwd: Option<&str>) {
+    fn run_script(&mut self, path: &str, cwd: Option<&str>, segment: &str) {
         let name = file_name(path);
-        if !name.is_empty() && !name.contains(['$', '*', '`']) {
+        // Joining quoted parts could reveal a secret that masking did not see.
+        if !name.is_empty() && !name.contains(['$', '*', '`']) && segment.contains(path) {
             if !self.scripts.iter().any(|s| s == name) {
                 self.scripts.push(name.into());
             }
@@ -107,7 +108,7 @@ impl ShellCommand {
             };
             for word in &words {
                 for part in std::iter::once(word.as_str()).chain(word.split('=').skip(1)) {
-                    if let Some(path) = absolute(part) {
+                    if let Some(path) = absolute(part).filter(|_| segment.contains(part)) {
                         self.mention(normalize_cwd(None, &path).as_deref());
                     }
                 }
@@ -164,7 +165,8 @@ impl ShellCommand {
             };
             let exe = program(word);
             if exe == "cat" || exe == "tee" {
-                if let (Some(text), Some(path)) = (document, written_path(exe, args)) {
+                let path = written_path(exe, args).filter(|path| segment.contains(path));
+                if let (Some(text), Some(path)) = (document, path) {
                     self.written.push((file_name(path).into(), text.clone()));
                 }
                 continue;
@@ -173,9 +175,10 @@ impl ShellCommand {
                 let Some(dir) = args.iter().rfind(|s| !s.starts_with('-')) else {
                     continue;
                 };
-                let dir = home_variable(dir);
-                cwd = normalize_cwd(cwd.as_deref(), &dir);
-                self.mention(cwd.as_deref());
+                cwd = normalize_cwd(cwd.as_deref(), &home_variable(dir));
+                if segment.contains(dir.as_str()) {
+                    self.mention(cwd.as_deref());
+                }
                 continue;
             }
             if SHELLS.contains(&exe) {
@@ -190,18 +193,18 @@ impl ShellCommand {
                     .iter()
                     .find(|s| !s.starts_with(['-', '<', '>', '+']) && !s.starts_with(DOCUMENT))
                 {
-                    self.run_script(path, cwd.as_deref());
+                    self.run_script(path, cwd.as_deref(), &segment);
                 } else if let Some(text) = document {
                     self.walk(text, cwd.clone(), depth + 1);
                 }
                 continue;
             }
             if is_script(word) {
-                self.run_script(word, cwd.as_deref());
+                self.run_script(word, cwd.as_deref(), &segment);
                 continue;
             }
             if let Some(harness) = headless(exe, args) {
-                self.launch(harness, args, cwd.as_deref(), false);
+                self.launch(harness, args, cwd.as_deref(), &segment, false);
             } else if !HARNESSES.contains(&exe) && !INERT.contains(&exe) {
                 // `dispatch reviewer codex exec ...` passes a whole command on.
                 let passed = (0..args.len()).find_map(|at| {
@@ -209,13 +212,20 @@ impl ShellCommand {
                     Some((headless(program(&args[at]), rest)?, rest))
                 });
                 if let Some((harness, rest)) = passed {
-                    self.launch(harness, rest, cwd.as_deref(), true);
+                    self.launch(harness, rest, cwd.as_deref(), &segment, true);
                 }
             }
         }
     }
 
-    fn launch(&mut self, harness: HarnessKind, args: &[String], cwd: Option<&str>, wrapped: bool) {
+    fn launch(
+        &mut self,
+        harness: HarnessKind,
+        args: &[String],
+        cwd: Option<&str>,
+        segment: &str,
+        wrapped: bool,
+    ) {
         if asks_for_help(args) {
             return;
         }
@@ -224,7 +234,9 @@ impl ShellCommand {
             Some(dir) => normalize_cwd(cwd, dir),
             None => cwd.map(str::to_owned),
         };
-        self.mention(cwd.as_deref());
+        if dir.is_none_or(|dir| segment.contains(dir)) {
+            self.mention(cwd.as_deref());
+        }
         let (native_id, continues) = requested_id(harness, args);
         self.launches.push(ShellLaunch {
             hint: SpawnHint {
@@ -720,6 +732,23 @@ mod tests {
             ]
         );
         assert!(found.launches.is_empty());
+    }
+
+    #[test]
+    fn joined_quotes_never_reveal_a_name_that_masking_missed() {
+        for text in [
+            "bash /srv/a/b/run-\"to\"ken.sh",
+            "cat > /srv/a/run-\"to\"ken.sh <<E\ncodex exec -\nE",
+            "cd /srv/a/\"to\"ken",
+            "codex exec -C /srv/a/\"to\"ken -",
+            "MODE=/srv/a/\"to\"ken true",
+        ] {
+            let found = read(text);
+            let stored = format!("{:?}{:?}{:?}", found.scripts, found.written, found.projects);
+            assert!(!stored.contains("token"), "{stored}");
+        }
+        // Quotes around a whole name are common and harmless.
+        assert_eq!(read("bash \"/srv/a/b/run.sh\"").scripts, ["run.sh"]);
     }
 
     #[test]

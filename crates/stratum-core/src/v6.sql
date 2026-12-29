@@ -22,8 +22,17 @@ CREATE INDEX by_launcher ON launchers(session_id, event_index);
 CREATE INDEX by_script ON launchers(name) WHERE name IS NOT NULL;
 CREATE INDEX by_run ON launchers(runs) WHERE runs IS NOT NULL;
 CREATE INDEX pending_scripts ON launchers(name) WHERE pending=1 AND name IS NOT NULL;
-CREATE INDEX wrapped_calls ON invocations(start_ms) WHERE wrapped=1;
+-- New sessions are recent, so few calls end after they start.
+CREATE INDEX wrapped_calls ON invocations(end_ms,start_ms) WHERE wrapped=1;
 CREATE INDEX pending_calls ON invocations(parent_id) WHERE wrapped=1 AND pending=1;
+-- Calls that relied on a script must be matched again without its definition.
+CREATE TRIGGER forget_script AFTER DELETE ON launchers WHEN old.name IS NOT NULL BEGIN
+    UPDATE invocations SET pending=1 WHERE wrapped=1 AND rowid IN (
+        SELECT i.rowid FROM launchers r CROSS JOIN invocations i
+            ON i.parent_id=r.session_id AND i.event_index=r.event_index
+        WHERE r.name IS NULL AND (r.runs=old.name OR r.runs IN (
+            SELECT name FROM launchers WHERE runs=old.name AND name IS NOT NULL)));
+END;
 -- Reread local logs once, as in v5, to find these launches.
 UPDATE sources SET modified_ns=-1, file_id=0 WHERE path IN (
     SELECT source_path FROM sessions WHERE source_kind='local'

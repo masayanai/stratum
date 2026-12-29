@@ -241,6 +241,8 @@ impl Invocation {
                  AND NOT EXISTS (SELECT 1 FROM invocations later
                      WHERE later.parent_id=?1 AND later.task=?3 AND later.event_index>?2
                      AND later.start_ms<=s.started_at_ms)
+                 AND (?4<=s.started_at_ms OR NOT EXISTS (SELECT 1 FROM invocations earlier
+                     WHERE earlier.parent_id=?1 AND earlier.task=?3 AND earlier.event_index<?2))
                  HAVING count(*)=1",
                     params![self.parent, self.index, task, self.start, EARLY_MS],
                     |r| r.get::<_, Option<String>>(0),

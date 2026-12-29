@@ -245,6 +245,27 @@ fn leaves_unrelated_or_unclear_launches_unlinked() -> Result<()> {
 }
 
 #[test]
+fn forgetting_a_script_removes_the_links_that_relied_on_it() -> Result<()> {
+    let mut author = parent("author");
+    write(&mut author, HOUR, "/x/run-review.sh", "codex exec -\n");
+    write(&mut author, HOUR, "/x/all.sh", "bash /x/run-review.sh\n");
+    for script in ["run-review.sh", "all.sh"] {
+        let mut lead = parent("lead");
+        call(&mut lead, 2 * HOUR, &format!("bash ~/jobs/one/{script}"));
+        let review = child("review", 2 * HOUR + 4000, "jobs/one/wt");
+        let mut store = Store::open(":memory:")?;
+        store.upsert_sessions(&[author.clone(), lead, review])?;
+        assert_eq!(store.get_lineage_tree("codex:review")?.edges.len(), 1);
+        // The author's log is replaced by one that writes no script.
+        store.upsert_sessions(&[parent("author")])?;
+        assert!(store.get_lineage_tree("codex:review")?.edges.is_empty());
+        store.upsert_sessions(&[author.clone()])?;
+        assert_eq!(store.get_lineage_tree("codex:review")?.edges.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn picks_the_nearest_earlier_call_and_one_child_per_call() -> Result<()> {
     let mut lead = parent("lead");
     call(&mut lead, HOUR, LAUNCHER);
@@ -288,10 +309,10 @@ fn stronger_evidence_wins_over_a_wrapped_guess() -> Result<()> {
         store.get_lineage_tree("codex:review")?.edges[0].confidence,
         1.
     );
-    // An older ID in the output proves nothing.
+    // An older ID proves nothing, and another ID contradicts the guess.
     printed(&mut lead, at + 60_000, "session id: older");
     let older = child("older", HOUR, "jobs/one/wt");
-    assert_eq!(links(&[lead, older])?, []);
+    assert_eq!(links(&[lead, older, review])?, []);
     Ok(())
 }
 
@@ -374,7 +395,9 @@ fn links_codex_subagents_by_task_name_and_ignores_copied_history() -> Result<()>
                 + &spawn(2, "b", "ui", 9)
                 + &spawn(3, "c", "retry", 8)
                 + &spawn(4, "d", "retry", 9)
-                + &spawn(5, "e", "missing", 9),
+                + &spawn(5, "e", "missing", 9)
+                // Retried just after the first child started, without a new child.
+                + &spawn(6, "f", "ui", 12),
         ),
         // The copy of the parent's calls precedes ordinal 3. A later call is its own.
         (
