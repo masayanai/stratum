@@ -49,7 +49,7 @@ impl HarnessAdapter for ClaudeCode {
         });
         // A fork's log opens with a reference to its parent, then a copy of the
         // call that created the fork, then the fork's own prompt.
-        let mut inherits = awaits_prompt(path, offset)?;
+        let mut inherits = awaits_prompt(path, offset, transcript)?;
         read_log(path, offset, previous, |slot, mut row| {
             // Never retain request blobs, routing credentials, owner data or attachments.
             let Some("user" | "assistant" | "fork-context-ref" | "custom-title") =
@@ -212,7 +212,7 @@ impl HarnessAdapter for ClaudeCode {
 
 /// Whether the log before `offset` is a fork that has not reached its own prompt.
 /// The prompt is among the first records, so an append only rereads those.
-fn awaits_prompt(path: &Path, offset: u64) -> Result<bool> {
+fn awaits_prompt(path: &Path, offset: u64, transcript: Option<&str>) -> Result<bool> {
     ensure!(
         !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
         "unsafe session file"
@@ -250,7 +250,11 @@ fn awaits_prompt(path: &Path, offset: u64) -> Result<bool> {
                 Some("thinking" | "tool_use" | "tool_result")
             ) && string(block).or_else(|| string(&block["text"])).is_some()
         };
-        if at < offset && row["type"] == "user" && blocks.iter().any(prompt) {
+        // The reader also skips messages copied from another session.
+        let foreign = transcript
+            .zip(row["sessionId"].as_str())
+            .is_some_and(|(own, id)| own != id);
+        if at < offset && row["type"] == "user" && !foreign && blocks.iter().any(prompt) {
             return Ok(false);
         }
         at += line.len() as u64;

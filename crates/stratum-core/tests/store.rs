@@ -707,6 +707,8 @@ fn a_resumed_session_may_be_older_whatever_else_the_command_prints() -> Result<(
             parent,
             candidate(HarnessKind::Codex, id, 1),
             candidate(HarnessKind::Codex, "other", 1),
+            // A resumed session is never one that only just started.
+            candidate(HarnessKind::Codex, "nearby", 101_000),
             elsewhere,
         ])?;
         let edges = store.get_lineage_tree("codex:parent")?.edges;

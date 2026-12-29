@@ -111,7 +111,7 @@ pub(crate) fn record(
             // prints. Others may continue it under a new ID, which then has to
             // belong to a session that this call started.
             tx.execute(
-                "UPDATE invocations SET end_ms=coalesce(?1,end_ms), 
+                "UPDATE invocations SET end_ms=coalesce(?1,end_ms),
                     captured=CASE WHEN continues=?5 AND target='codex' THEN captured
                         ELSE coalesce(?2,captured) END,
                     continues=CASE WHEN continues=?5 AND target<>'codex'
@@ -227,6 +227,10 @@ impl Invocation {
             edge.evidence_reason =
                 "Claude fork-context-ref matched parent session and Agent message UUID".into();
             return Ok(Some(edge));
+        }
+        // `codex exec resume` never starts a new session.
+        if self.continues && self.target == "codex" {
+            return Ok(None);
         }
         let (Some(start), Some(end), Some(cwd)) = (self.start, self.end, self.cwd.as_deref())
         else {

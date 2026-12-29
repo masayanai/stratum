@@ -636,3 +636,38 @@ fn two_forks_of_a_failed_call_are_ambiguous_in_any_order() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_prompt_copied_from_another_session_does_not_end_a_forks_history() -> Result<()> {
+    let id = "00000000-0000-4000-8000-00000000000c";
+    let dir = tempfile::tempdir()?;
+    let adapter = Appending::new(dir.path());
+    let path = dir.path().join(format!("{id}.jsonl"));
+    let own =
+        |row: String| row.replace("\"sessionId\":\"lead\"", &format!("\"sessionId\":\"{id}\""));
+    let fork = format!(
+        "{{\"type\":\"fork-context-ref\",\"sessionId\":\"{id}\",\"parentLastUuid\":\"x\"}}\n"
+    );
+    let text = serde_json::json!({"type":"text","text":"Copied"});
+    let foreign = claude_row(None, 1, "user", text.clone());
+    let copied = own(claude_row(None, 2, "assistant", tool_use("call", "Agent")));
+    let prompt = own(claude_row(None, 3, "user", text));
+    let spawn = own(claude_row(None, 4, "assistant", tool_use("own", "Agent")));
+    assert!(foreign.contains("\"lead\"") && copied.contains(id));
+    let mut store = Store::open(":memory:")?;
+    let mut data = String::new();
+    for (chunk, count) in [
+        (fork, 0),
+        (foreign, 0),
+        (copied, 0),
+        (prompt, 0),
+        (spawn, 1),
+    ] {
+        data += &chunk;
+        fs::write(&path, &data)?;
+        store.sync_file(&adapter, &path, false)?;
+        let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+        assert_eq!(summary.subagent_count, count);
+    }
+    Ok(())
+}
