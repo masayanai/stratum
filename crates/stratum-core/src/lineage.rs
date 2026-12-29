@@ -37,6 +37,7 @@ pub(crate) fn record(
             ..
         } => {
             let native = *category == ToolCategory::Subagent;
+            let mut continues = Continues::Nothing;
             let hint = if native {
                 SpawnHint {
                     harness: s.harness,
@@ -50,11 +51,12 @@ pub(crate) fn record(
                     payload.arguments.as_deref().unwrap_or(arguments_preview),
                 )
                 .unwrap_or_default();
-                let Some(hint) = SpawnHint::from_shell(command.as_deref(), &args, s.cwd.as_deref())
+                let Some(launch) = ShellLaunch::parse(command.as_deref(), &args, s.cwd.as_deref())
                 else {
                     return Ok(false);
                 };
-                hint
+                continues = launch.continues;
+                launch.hint
             } else {
                 return Ok(false);
             };
@@ -62,9 +64,9 @@ pub(crate) fn record(
                 .timestamp_ms
                 .map(|t| t.saturating_add(e.duration_ms.unwrap_or_default().max(0)));
             tx.execute(
-                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured,requested)
-                VALUES(?1,?2,?3,json_extract(?4,'$'),?5,?6,?7,?8,?9,?10,?10 IS NOT NULL)",
-                params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id])?;
+                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured,continues)
+                VALUES(?1,?2,?3,json_extract(?4,'$'),?5,?6,?7,?8,?9,?10,?11)",
+                params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id,continues as i64])?;
         }
         EventKind::ToolResult {
             call_id,
@@ -72,13 +74,9 @@ pub(crate) fn record(
             is_error,
             ..
         } if !call_id.is_empty() => {
-            let Some((native, linked)) = tx
-                .prepare_cached(
-                    "SELECT native,edge IS NOT NULL FROM invocations WHERE parent_id=? AND call_id=?",
-                )?
-                .query_row(params![s.id, call_id], |r| {
-                    Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
-                })
+            let Some(native) = tx
+                .prepare_cached("SELECT native FROM invocations WHERE parent_id=? AND call_id=?")?
+                .query_row(params![s.id, call_id], |r| r.get::<_, bool>(0))
                 .optional()?
             else {
                 return Ok(false);
@@ -97,26 +95,29 @@ pub(crate) fn record(
             .map(str::to_owned)
             .or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])));
             // Claude reports the agent ID of every child it starts. An error
-            // without one means the call was denied or invalid.
-            if s.harness == HarnessKind::ClaudeCode
-                && native
-                && *is_error
-                && captured.is_none()
-                && !linked
-            {
-                tx.execute(
-                    "DELETE FROM invocations WHERE parent_id=? AND call_id=?",
-                    params![s.id, call_id],
+            // without one normally means the call was denied or invalid. Keep
+            // the row: a fork can still prove otherwise, before or after this.
+            if s.harness == HarnessKind::ClaudeCode && native && *is_error && captured.is_none() {
+                let changed = tx.execute(
+                    "UPDATE invocations SET end_ms=coalesce(?,end_ms), uncounted=1
+                    WHERE parent_id=? AND call_id=? AND uncounted=0 AND captured IS NULL",
+                    params![e.timestamp_ms, s.id, call_id],
                 )?;
-                return Ok(true);
+                return Ok(changed > 0);
             }
-            // Printed IDs may belong to any session. Keep track of the ones the
-            // command itself asked for, which may legitimately be older.
+            // A printed ID may belong to any session. If it differs from the one
+            // the command named, it says nothing about continuing that session.
             tx.execute(
                 "UPDATE invocations SET end_ms=coalesce(?1,end_ms), captured=coalesce(?2,captured),
-                    requested=requested AND (?2 IS NULL OR ?2=captured)
+                    continues=CASE WHEN continues=?5 AND ?2<>captured THEN 0 ELSE continues END
                 WHERE parent_id=?3 AND call_id=?4",
-                params![e.timestamp_ms, captured, s.id, call_id],
+                params![
+                    e.timestamp_ms,
+                    captured,
+                    s.id,
+                    call_id,
+                    Continues::Named as i64
+                ],
             )?;
         }
         _ => {}
@@ -137,7 +138,8 @@ struct Invocation {
     start: Option<i64>,
     end: Option<i64>,
     captured: Option<String>,
-    requested: bool,
+    continues: bool,
+    uncounted: bool,
 }
 
 impl Invocation {
@@ -171,8 +173,10 @@ impl Invocation {
             };
             // A command can print the ID of any earlier session, such as when
             // it searches old logs. It cannot have launched that session.
+            // Zero means that the child's log has no usable timestamp.
             if !self.native
-                && !self.requested
+                && !self.continues
+                && started != 0
                 && self
                     .start
                     .is_some_and(|start| started < start.saturating_sub(EARLY_MS))
@@ -271,6 +275,25 @@ impl Invocation {
     }
 }
 
+// The call failed without naming a child, but the child's own log proves that it
+// started. Its count was removed when the error was recorded.
+fn restore_count(tx: &Transaction<'_>, call: &Invocation) -> Result<()> {
+    tx.execute(
+        "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',subagent_count+1) WHERE id=?",
+        [&call.parent],
+    )?;
+    tx.execute(
+        "UPDATE session_analytics SET profile=NULL,insights=NULL
+         WHERE session_pk=(SELECT pk FROM sessions WHERE id=?)",
+        [&call.parent],
+    )?;
+    tx.execute(
+        "UPDATE invocations SET uncounted=2 WHERE parent_id=? AND event_index=?",
+        params![call.parent, call.index],
+    )?;
+    Ok(())
+}
+
 // Reconsider both directions, including a child discovered before its caller,
 // a result appended later, and new candidates that invalidate an earlier guess.
 pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
@@ -283,7 +306,7 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             SELECT id,harness,summary ->> 'native_id' AS native_id,source_path,rollout_path,started_at_ms,parent_id
             FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND source_kind='local'
          )
-         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,requested FROM invocations
+         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,continues<>0,uncounted=1 FROM invocations
          WHERE rowid IN (
             SELECT i.rowid FROM touched s JOIN invocations i ON i.parent_id=s.id
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.child_id=s.id
@@ -308,7 +331,8 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
                 start: r.get(6)?,
                 end: r.get(7)?,
                 captured: r.get(8)?,
-                requested: r.get(9)?,
+                continues: r.get(9)?,
+                uncounted: r.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -317,6 +341,9 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             .resolve(tx)?
             .map(|edge| serde_json::to_string(&edge))
             .transpose()?;
+        if call.uncounted && edge.is_some() {
+            restore_count(tx, &call)?;
+        }
         tx.execute(
             "UPDATE invocations SET edge=? WHERE parent_id=? AND event_index=?",
             params![edge, call.parent, call.index],

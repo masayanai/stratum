@@ -197,7 +197,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
 }
 
 #[test]
-fn v5_rereads_grown_codex_and_claude_logs_from_the_start() -> Result<()> {
+fn v5_rereads_grown_local_logs_from_the_start() -> Result<()> {
     use stratum_adapters::{claude_code::ClaudeCode, codex::Codex, pi::PiAdapter};
     use stratum_types::HarnessAdapter;
     let dir = tempfile::tempdir()?;
@@ -227,13 +227,14 @@ fn v5_rereads_grown_codex_and_claude_logs_from_the_start() -> Result<()> {
     }
     // Return the index to v4 with a count from the old rules.
     store.db.execute_batch(
-        "ALTER TABLE invocations DROP COLUMN requested;
+        "ALTER TABLE invocations DROP COLUMN continues;
+         ALTER TABLE invocations DROP COLUMN uncounted;
          UPDATE sessions SET summary=json_set(summary,'$.subagent_count',9);
          PRAGMA user_version = 4;",
     )?;
     drop(store);
     let mut store = Store::open(&path)?;
-    for ((adapter, log, text), reread) in logs.iter().zip([true, true, false]) {
+    for (adapter, log, text) in &logs {
         // A live log can also have grown while the app was closed.
         std::fs::write(log, format!("{text}\n"))?;
         store.sync_file(*adapter, log, false)?;
@@ -242,7 +243,7 @@ fn v5_rereads_grown_codex_and_claude_logs_from_the_start() -> Result<()> {
             [log.to_str()],
             |r| r.get(0),
         )?;
-        assert_eq!(count < 9, reread, "{}", log.display());
+        assert!(count < 9, "{}", log.display());
     }
     Ok(())
 }

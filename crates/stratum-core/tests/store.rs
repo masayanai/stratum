@@ -653,7 +653,8 @@ fn printed(text: &str) -> TrajectoryEvent {
 #[test]
 fn printed_ids_never_link_sessions_that_started_before_the_call() -> Result<()> {
     // The call starts at 100 s and output from it may name any session.
-    for (started, linked) in [(94_999, false), (95_000, true), (130_000, true)] {
+    // A log without timestamps reports zero, which proves nothing.
+    for (started, linked) in [(94_999, false), (95_000, true), (130_000, true), (0, true)] {
         for parent_first in [true, false] {
             let mut store = Store::open(":memory:")?;
             let mut parent = caller("cd ../repo && codex exec");
@@ -677,13 +678,15 @@ fn printed_ids_never_link_sessions_that_started_before_the_call() -> Result<()> 
 #[test]
 fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result<()> {
     let id = "00000000-0000-4000-8000-000000000001";
-    for (output, linked) in [
-        (format!("session id: {id}"), true),
-        ("no id here".into(), true),
-        ("session id: other".into(), false),
+    for (target, output, linked) in [
+        (id, format!("session id: {id}"), true),
+        (id, "no id here".into(), true),
+        (id, "session id: other".into(), false),
+        ("--last", "session id: other".into(), true),
+        ("--last", "no id here".into(), false),
     ] {
         let mut store = Store::open(":memory:")?;
-        let mut parent = caller(&format!("codex exec resume {id} 'continue'"));
+        let mut parent = caller(&format!("codex exec resume {target} 'continue'"));
         parent.events.push(printed(&output));
         store.upsert_sessions(&[
             parent,

@@ -5,6 +5,7 @@ mod ipc;
 mod paths;
 mod spawn;
 pub use paths::{home_dir, normalize_cwd, project_key};
+pub use spawn::{Continues, ShellLaunch};
 
 pub use analytics::*;
 pub use ingest::*;

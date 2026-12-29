@@ -47,6 +47,10 @@ impl HarnessAdapter for ClaudeCode {
                     _ => b.is_ascii_hexdigit(),
                 })
         });
+        // A fork's log opens with a reference to its parent, then a copy of the
+        // call that created the fork, then the fork's own prompt.
+        let mut inherits = previous.first().is_none_or(|s| s.step_count <= 1)
+            && first_record(path)?.is_some_and(|row| row["type"] == "fork-context-ref");
         read_log(path, offset, previous, |slot, mut row| {
             // Never retain request blobs, routing credentials, owner data or attachments.
             let Some("user" | "assistant" | "fork-context-ref" | "custom-title") =
@@ -180,14 +184,14 @@ impl HarnessAdapter for ClaudeCode {
                         }
                     }
                 };
-                // A fork opens with a copy of the call that created it. No subagent
-                // can spawn anything before it has received its own prompt.
-                if agent.is_some() && session.summary.title == session.summary.native_id {
-                    if let EventKind::ToolCall { category, .. } = &mut event {
-                        if *category == ToolCategory::Subagent {
-                            *category = ToolCategory::Other;
-                        }
+                match &mut event {
+                    EventKind::UserPrompt { .. } => inherits = false,
+                    EventKind::ToolCall { category, .. }
+                        if inherits && *category == ToolCategory::Subagent =>
+                    {
+                        *category = ToolCategory::Other;
                     }
+                    _ => {}
                 }
                 let spawn = matches!(
                     event,

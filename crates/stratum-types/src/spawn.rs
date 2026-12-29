@@ -9,6 +9,18 @@ impl SpawnHint {
         arguments: &Value,
         base: Option<&str>,
     ) -> Option<Self> {
+        ShellLaunch::parse(command, arguments, base).map(|launch| launch.hint)
+    }
+}
+
+/// A headless launch found in a shell command.
+pub struct ShellLaunch {
+    pub hint: SpawnHint,
+    pub continues: Continues,
+}
+
+impl ShellLaunch {
+    pub fn parse(command: Option<&str>, arguments: &Value, base: Option<&str>) -> Option<Self> {
         let cwd = arguments["workdir"]
             .as_str()
             .or(arguments["cwd"].as_str())
@@ -44,9 +56,21 @@ fn asks_for_help(args: &[String]) -> bool {
             .any(|s| matches!(s.as_str(), "--help" | "-h" | "--version" | "-V"))
 }
 
+/// Which sessions a launch may legitimately continue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Continues {
+    /// The command starts a session, so its child cannot be older.
+    #[default]
+    Nothing,
+    /// The command names the session in `SpawnHint::native_id`.
+    Named,
+    /// The command resumes a session without giving its ID.
+    Any,
+}
+
 /// The session a command names itself, either to create or to resume it.
 /// Short flags differ per CLI: `codex exec -s` selects a sandbox.
-fn requested_id(harness: HarnessKind, args: &[String]) -> Option<&str> {
+fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continues) {
     let is_uuid = |id: &&str| {
         id.len() == 36
             && id.bytes().enumerate().all(|(i, b)| match i {
@@ -54,18 +78,49 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> Option<&str> {
                 _ => b.is_ascii_hexdigit(),
             })
     };
-    match harness {
+    let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
+    let args = &args[..end];
+    let has = |flags: &[&str]| args.iter().any(|s| flags.contains(&s.as_str()));
+    let (id, resumes) = match harness {
         // Codex assigns new IDs itself and only accepts one to resume.
-        HarnessKind::Codex => option(args, &["resume"]).filter(is_uuid),
-        HarnessKind::OpenCode => option(args, &["--session", "-s"]),
-        HarnessKind::ClaudeCode => option(args, &["--session-id", "--session"])
-            .or_else(|| option(args, &["--resume", "-r"]).filter(is_uuid)),
-        _ => option(args, &["--session-id", "--session"]),
-    }
-    .filter(|id| !id.is_empty())
+        HarnessKind::Codex => {
+            let resume = args.iter().position(|s| s == "exec").and_then(|exec| {
+                let at = args[exec..].iter().position(|s| s == "resume")?;
+                Some(&args[exec + at + 1..])
+            });
+            (
+                resume
+                    .and_then(|rest| rest.first())
+                    .map(String::as_str)
+                    .filter(is_uuid),
+                resume.is_some(),
+            )
+        }
+        HarnessKind::OpenCode => (
+            option(args, &["--session", "-s"]),
+            has(&["--continue", "-c"]),
+        ),
+        HarnessKind::ClaudeCode => (
+            option(args, &["--session-id", "--session"])
+                .or_else(|| option(args, &["--resume", "-r"]).filter(is_uuid)),
+            has(&["--resume", "-r", "--continue", "-c"])
+                || args.iter().any(|s| s.starts_with("--resume=")),
+        ),
+        _ => (
+            option(args, &["--session-id", "--session"]),
+            has(&["--continue", "-c", "--resume", "-r"]),
+        ),
+    };
+    let id = id.filter(|id| !id.is_empty());
+    let continues = match (id, resumes) {
+        (Some(_), _) => Continues::Named,
+        (None, true) => Continues::Any,
+        (None, false) => Continues::Nothing,
+    };
+    (id, continues)
 }
 
-fn headless(cmd: &str, mut cwd: Option<String>) -> Option<SpawnHint> {
+fn headless(cmd: &str, mut cwd: Option<String>) -> Option<ShellLaunch> {
     // Split operators only outside quotes. In particular, quoted examples in
     // echo/printf and prompt strings must never become an invocation.
     let mut quote = None;
@@ -138,12 +193,16 @@ fn headless(cmd: &str, mut cwd: Option<String>) -> Option<SpawnHint> {
         if let Some(dir) = option(args, &["-C", "--cd", "--cwd", "--dir"]) {
             cwd = normalize_cwd(cwd.as_deref(), dir);
         }
-        return Some(SpawnHint {
-            harness,
-            cwd,
-            model: option(args, &["-m", "--model"]).map(str::to_owned),
-            native_id: requested_id(harness, args).map(str::to_owned),
-            prompt: None,
+        let (native_id, continues) = requested_id(harness, args);
+        return Some(ShellLaunch {
+            hint: SpawnHint {
+                harness,
+                cwd,
+                model: option(args, &["-m", "--model"]).map(str::to_owned),
+                native_id: native_id.map(str::to_owned),
+                prompt: None,
+            },
+            continues,
         });
     }
     None
