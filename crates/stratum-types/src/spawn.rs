@@ -79,8 +79,7 @@ impl ShellCommand {
 
     fn run_script(&mut self, path: &str, cwd: Option<&str>, segment: &str) {
         let name = file_name(path);
-        // Joining quoted parts could reveal a secret that masking did not see.
-        if !name.is_empty() && !name.contains(['$', '*', '`']) && segment.contains(path) {
+        if !name.is_empty() && !name.contains(['$', '*', '`']) && literal(segment, path) {
             if !self.scripts.iter().any(|s| s == name) {
                 self.scripts.push(name.into());
             }
@@ -118,7 +117,7 @@ impl ShellCommand {
             };
             for word in &words {
                 for part in std::iter::once(word.as_str()).chain(word.split('=').skip(1)) {
-                    if let Some(path) = absolute(part).filter(|_| segment.contains(part)) {
+                    if let Some(path) = absolute(part).filter(|_| literal(&segment, part)) {
                         self.mention(normalize_cwd(None, &path).as_deref());
                     }
                 }
@@ -154,6 +153,7 @@ impl ShellCommand {
                     // `out=$(...)` runs its substitution.
                     if let Some(inner) = word
                         .split_once("$(")
+                        .filter(|_| !segment.contains("'$("))
                         .and_then(|(_, rest)| rest.rsplit_once(')'))
                     {
                         self.walk(inner.0, cwd.clone(), depth + 1);
@@ -168,7 +168,7 @@ impl ShellCommand {
             };
             let exe = program(word);
             if exe == "cat" || exe == "tee" {
-                let path = written_path(exe, args).filter(|path| segment.contains(path));
+                let path = written_path(exe, args).filter(|path| literal(&segment, path));
                 if let (Some(text), Some(path)) = (document, path) {
                     self.written.push((file_name(path).into(), text.clone()));
                 }
@@ -179,7 +179,7 @@ impl ShellCommand {
                     continue;
                 };
                 cwd = normalize_cwd(cwd.as_deref(), &home_variable(dir))
-                    .filter(|_| segment.contains(dir.as_str()));
+                    .filter(|_| literal(&segment, dir));
                 self.mention(cwd.as_deref());
                 continue;
             }
@@ -233,13 +233,13 @@ impl ShellCommand {
         }
         let dir = option(args, &["-C", "--cd", "--cwd", "--dir"]);
         let cwd = match dir {
-            Some(dir) => normalize_cwd(cwd, dir).filter(|_| segment.contains(dir)),
+            Some(dir) => normalize_cwd(cwd, dir).filter(|_| literal(segment, dir)),
             None => cwd.map(str::to_owned),
         };
         self.mention(cwd.as_deref());
         let (native_id, continues) = requested_id(harness, args);
-        let native_id = native_id.filter(|id| segment.contains(id));
-        let model = option(args, &["-m", "--model"]).filter(|name| segment.contains(name));
+        let native_id = native_id.filter(|id| literal(segment, id));
+        let model = option(args, &["-m", "--model"]).filter(|name| literal(segment, name));
         self.launches.push(ShellLaunch {
             hint: SpawnHint {
                 harness,
@@ -256,6 +256,12 @@ impl ShellCommand {
             wrapped,
         });
     }
+}
+
+/// Whether a word was written in one piece. Joining quoted parts could reveal a
+/// secret that masking did not see. An escaped space does not split a word.
+fn literal(segment: &str, word: &str) -> bool {
+    segment.contains(word) || segment.replace("\\ ", " ").contains(word)
 }
 
 const MAX_NESTING: usize = 8;
@@ -735,6 +741,7 @@ mod tests {
             "echo codex exec",
             "timeout 5 echo codex exec -",
             "sudo -u me grep -r codex exec .",
+            "example='$(codex exec --json -)'; printf '%s' \"$example\"",
             "grep -rn codex exec .",
             "git log --grep codex exec",
             "pkill -f codex exec",
@@ -809,6 +816,9 @@ mod tests {
             let hints: Vec<_> = found.launches.iter().map(|l| &l.hint).collect();
             assert!(!format!("{hints:?}").contains("token"), "{text}");
         }
+        let spaced = read("codex -C /srv/a/client\\ app exec -");
+        let dir = spaced.launches[0].hint.cwd.as_deref();
+        assert_eq!(dir, Some("/srv/a/client app"));
         // Quotes around a whole name are common and harmless.
         assert_eq!(read("bash \"/srv/a/b/run.sh\"").scripts, ["run.sh"]);
     }

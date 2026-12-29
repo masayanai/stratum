@@ -422,13 +422,19 @@ fn links_codex_subagents_by_task_name_and_ignores_copied_history() -> Result<()>
     ];
     let dir = tempfile::tempdir()?;
     let adapter = Codex(dir.path().into());
-    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
+    for (order, split) in [
+        ([0, 1, 2, 3], true),
+        ([3, 2, 1, 0], true),
+        ([1, 0, 3, 2], true),
+        ([1, 0, 3, 2], false),
+    ] {
         let mut store = Store::open(":memory:")?;
         for i in order {
             let (id, log) = &logs[i];
             let path = dir.path().join(format!("rollout-{id}.jsonl"));
             // Every split must give the same result as one read.
-            for end in log.match_indices('\n').map(|(at, _)| at + 1) {
+            let ends = log.match_indices('\n').map(|(at, _)| at + 1);
+            for end in ends.skip(if split { 0 } else { log.lines().count() - 1 }) {
                 fs::write(&path, &log[..end])?;
                 store.sync_file(&adapter, &path, false)?;
             }
