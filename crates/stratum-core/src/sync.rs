@@ -65,8 +65,25 @@ impl Stamp {
 
 // Prior summaries contain counts, but no turn or pending tool names.
 // Restore that context from the index without rereading the log.
-fn restore_context(tx: &Connection, session: &mut stratum_types::ParsedSession) -> Result<()> {
+fn restore_context(
+    tx: &Connection,
+    session: &mut stratum_types::ParsedSession,
+    previous: &[SessionSummary],
+) -> Result<()> {
     let id = &session.summary.id;
+    // Resolving a child can correct the parent's count while its append is parsed.
+    if let Some(planned) = previous.iter().find(|s| s.id == *id) {
+        let stored: Option<u32> = tx
+            .query_row(
+                "SELECT subagent_count FROM sessions WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let count = &mut session.summary.subagent_count;
+        *count = (*count + stored.unwrap_or(planned.subagent_count))
+            .saturating_sub(planned.subagent_count);
+    }
     let prior_turn: u32 = tx
         .query_row(
             "SELECT preview ->> 'turn_index' FROM events
@@ -233,7 +250,7 @@ impl Plan {
                     HarnessKind::Codex | HarnessKind::ClaudeCode | HarnessKind::Pi
                 )
             {
-                restore_context(db, &mut session)?;
+                restore_context(db, &mut session, &self.previous)?;
             }
             index::write(db, &session, self.offset != 0)?;
             ids.push(session.summary.id);
@@ -699,6 +716,31 @@ mod tests {
     }
 
     const LOG: &str = include_str!("../../../fixtures/codex/rollout-main.jsonl");
+
+    #[test]
+    fn an_append_keeps_a_count_corrected_while_it_was_parsed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-main.jsonl");
+        let adapter = Codex(dir.path().into());
+        fs::write(&path, LOG)?;
+        let mut store = Store::open(":memory:")?;
+        store.sync_file(&adapter, &path, false)?;
+        fs::write(&path, format!("{LOG}{}\n", LOG.lines().last().unwrap()))?;
+        let plan = Plan::new(&store.db, &path, Stamp::read(&path)?, &adapter, false)?.unwrap();
+        assert!(plan.offset > 0);
+        let batch = plan.parse(&adapter)?;
+        let expected = batch.sessions[0].summary.subagent_count + 1;
+        store.db.execute(
+            "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',subagent_count+1)",
+            [],
+        )?;
+        plan.write(&store.db, batch)?;
+        let count: u32 = store
+            .db
+            .query_row("SELECT subagent_count FROM sessions", [], |r| r.get(0))?;
+        assert_eq!(count, expected);
+        Ok(())
+    }
 
     #[test]
     fn rejects_same_size_rewrite_and_removal_after_parallel_parse() -> Result<()> {

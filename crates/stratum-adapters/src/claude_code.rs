@@ -49,8 +49,7 @@ impl HarnessAdapter for ClaudeCode {
         });
         // A fork's log opens with a reference to its parent, then a copy of the
         // call that created the fork, then the fork's own prompt.
-        let mut inherits = previous.first().is_none_or(|s| s.step_count <= 1)
-            && first_record(path)?.is_some_and(|row| row["type"] == "fork-context-ref");
+        let mut inherits = awaits_prompt(path, offset)?;
         read_log(path, offset, previous, |slot, mut row| {
             // Never retain request blobs, routing credentials, owner data or attachments.
             let Some("user" | "assistant" | "fork-context-ref" | "custom-title") =
@@ -208,6 +207,38 @@ impl HarnessAdapter for ClaudeCode {
                 }
             }
         })
+    }
+}
+
+/// Whether the log before `offset` is a fork that has not reached its own prompt.
+/// The prompt is among the first records, so an append only rereads those.
+fn awaits_prompt(path: &Path, offset: u64) -> Result<bool> {
+    ensure!(
+        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+        "unsafe session file"
+    );
+    let mut input = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    let mut at = 0;
+    loop {
+        line.clear();
+        input.read_until(b'\n', &mut line)?;
+        let row = serde_json::from_slice::<Value>(&line).unwrap_or_default();
+        if at == 0 && row["type"] != "fork-context-ref" {
+            return Ok(false);
+        }
+        if line.last() != Some(&b'\n') || (at > 0 && at >= offset) {
+            return Ok(true);
+        }
+        let body = &row["message"]["content"];
+        let blocks = body.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if at < offset
+            && row["type"] == "user"
+            && (body.is_string() || blocks.iter().any(|block| block["text"].is_string()))
+        {
+            return Ok(false);
+        }
+        at += line.len() as u64;
     }
 }
 

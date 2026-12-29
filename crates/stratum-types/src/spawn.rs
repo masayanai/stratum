@@ -56,6 +56,56 @@ fn asks_for_help(args: &[String]) -> bool {
             .any(|s| matches!(s.as_str(), "--help" | "-h" | "--version" | "-V"))
 }
 
+/// `codex exec` options that take a separate value.
+const CODEX_VALUES: &[&str] = &[
+    "-c",
+    "--config",
+    "-C",
+    "--cd",
+    "-i",
+    "--image",
+    "-m",
+    "--model",
+    "-o",
+    "--output-last-message",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "--add-dir",
+    "--approvals-reviewer",
+    "--color",
+    "--cyber-access-program",
+    "--disable",
+    "--effort",
+    "--enable",
+    "--env",
+    "--local-provider",
+    "--output-schema",
+    "--reasoning-summary",
+    "--remote",
+    "--remote-auth-token-env",
+    "--service-tier",
+    "--thread-source",
+    "--verbosity",
+    "--web-search",
+];
+
+/// Arguments after `codex exec resume`, if that is the subcommand.
+fn codex_resume(args: &[String]) -> Option<&[String]> {
+    let mut at = args.iter().position(|s| s == "exec")? + 1;
+    while let Some(arg) = args.get(at) {
+        if arg == "resume" {
+            return Some(&args[at + 1..]);
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return None;
+        }
+        at += 1 + usize::from(CODEX_VALUES.contains(&arg.as_str()));
+    }
+    None
+}
+
 /// Which sessions a launch may legitimately continue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Continues {
@@ -84,10 +134,7 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
     let (id, resumes) = match harness {
         // Codex assigns new IDs itself and only accepts one to resume.
         HarnessKind::Codex => {
-            let resume = args.iter().position(|s| s == "exec").and_then(|exec| {
-                let at = args[exec..].iter().position(|s| s == "resume")?;
-                Some(&args[exec + at + 1..])
-            });
+            let resume = codex_resume(args);
             (
                 resume
                     .and_then(|rest| rest.first())

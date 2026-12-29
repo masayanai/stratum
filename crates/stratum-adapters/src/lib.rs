@@ -104,17 +104,6 @@ fn read_log(
     })
 }
 
-// An append starts past the header, which may describe the rest of the log.
-fn first_record(path: &Path) -> Result<Option<Value>> {
-    ensure!(
-        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
-        "unsafe session file"
-    );
-    let mut line = Vec::new();
-    BufReader::new(File::open(path)?).read_until(b'\n', &mut line)?;
-    Ok(serde_json::from_slice(&line).ok())
-}
-
 // Live JSONL writers may stop anywhere, including partway through a UTF-8 character.
 // Only advance the byte cursor past a complete, newline-terminated record.
 fn read_complete_lines(
@@ -277,6 +266,9 @@ mod tests {
             ("codex exec resume --last".into(), None),
             (format!("codex exec resume {id} 'go on'"), Some(id)),
             (format!("codex exec -- resume {id}"), None),
+            (format!("codex exec -C resume {id}"), None),
+            (format!("codex exec 'fix it' resume {id}"), None),
+            (format!("codex exec -m tiny --json resume {id}"), Some(id)),
             (format!("claude -p -r {id}"), Some(id)),
             ("claude -p --resume title".into(), None),
         ] {

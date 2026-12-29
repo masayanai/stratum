@@ -680,6 +680,7 @@ fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result
     let id = "00000000-0000-4000-8000-000000000001";
     for (target, output, linked) in [
         (id, format!("session id: {id}"), true),
+        (id, format!("/logs/rollout-{id}.jsonl"), true),
         (id, "no id here".into(), true),
         (id, "session id: other".into(), false),
         ("--last", "session id: other".into(), true),

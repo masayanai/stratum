@@ -107,9 +107,10 @@ pub(crate) fn record(
             }
             // A printed ID may belong to any session. If it differs from the one
             // the command named, it says nothing about continuing that session.
+            // A rollout path contains the ID of its session.
             tx.execute(
                 "UPDATE invocations SET end_ms=coalesce(?1,end_ms), captured=coalesce(?2,captured),
-                    continues=CASE WHEN continues=?5 AND ?2<>captured THEN 0 ELSE continues END
+                    continues=CASE WHEN continues=?5 AND instr(?2,captured)=0 THEN 0 ELSE continues END
                 WHERE parent_id=?3 AND call_id=?4",
                 params![
                     e.timestamp_ms,
@@ -139,7 +140,7 @@ struct Invocation {
     end: Option<i64>,
     captured: Option<String>,
     continues: bool,
-    uncounted: bool,
+    uncounted: i64,
 }
 
 impl Invocation {
@@ -275,12 +276,12 @@ impl Invocation {
     }
 }
 
-// The call failed without naming a child, but the child's own log proves that it
-// started. Its count was removed when the error was recorded.
-fn restore_count(tx: &Transaction<'_>, call: &Invocation) -> Result<()> {
+// The call failed without naming a child, so its count was removed. The child's
+// own log can still prove that it started, until another fork makes that unclear.
+fn recount(tx: &Transaction<'_>, call: &Invocation, change: i64) -> Result<()> {
     tx.execute(
-        "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',subagent_count+1) WHERE id=?",
-        [&call.parent],
+        "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',max(0,subagent_count+?)) WHERE id=?",
+        params![change, call.parent],
     )?;
     tx.execute(
         "UPDATE session_analytics SET profile=NULL,insights=NULL
@@ -288,8 +289,8 @@ fn restore_count(tx: &Transaction<'_>, call: &Invocation) -> Result<()> {
         [&call.parent],
     )?;
     tx.execute(
-        "UPDATE invocations SET uncounted=2 WHERE parent_id=? AND event_index=?",
-        params![call.parent, call.index],
+        "UPDATE invocations SET uncounted=? WHERE parent_id=? AND event_index=?",
+        params![if change > 0 { 2 } else { 1 }, call.parent, call.index],
     )?;
     Ok(())
 }
@@ -306,7 +307,7 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             SELECT id,harness,summary ->> 'native_id' AS native_id,source_path,rollout_path,started_at_ms,parent_id
             FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND source_kind='local'
          )
-         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,continues<>0,uncounted=1 FROM invocations
+         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,continues<>0,uncounted FROM invocations
          WHERE rowid IN (
             SELECT i.rowid FROM touched s JOIN invocations i ON i.parent_id=s.id
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.child_id=s.id
@@ -341,8 +342,10 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             .resolve(tx)?
             .map(|edge| serde_json::to_string(&edge))
             .transpose()?;
-        if call.uncounted && edge.is_some() {
-            restore_count(tx, &call)?;
+        match (call.uncounted, edge.is_some()) {
+            (1, true) => recount(tx, &call, 1)?,
+            (2, false) => recount(tx, &call, -1)?,
+            _ => {}
         }
         tx.execute(
             "UPDATE invocations SET edge=? WHERE parent_id=? AND event_index=?",

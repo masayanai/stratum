@@ -531,9 +531,11 @@ fn handbacks_and_copied_fork_calls_are_not_spawns() -> Result<()> {
         + &claude_row(agent, 4, "assistant", tool_use("back", "SubagentHandback"));
     let path = dir.path().join("agent-fork.jsonl");
     let mut store = Store::open(":memory:")?;
-    // The copied call may arrive in a later read than the fork reference.
+    // The copied call may arrive in a later read than what precedes it.
+    let thought = serde_json::json!({"type":"thinking","thinking":"Split the work."});
+    let thought = claude_row(agent, 1, "assistant", thought);
     let mut data = String::new();
-    for chunk in [fork, &copied, &rest] {
+    for chunk in [fork, &thought, &copied, &rest] {
         data += chunk;
         fs::write(&path, &data)?;
         store.sync_file(&adapter, &path, false)?;
@@ -595,6 +597,36 @@ fn a_failed_call_counts_once_its_fork_proves_it_started_in_any_order() -> Result
             let summary = store.session_for_export("claude:review")?.summary;
             assert_eq!(summary.subagent_count, 1, "{order:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn two_forks_of_a_failed_call_are_ambiguous_in_any_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = ClaudeCode(dir.path().into());
+    let failed = CLAUDE
+        .replace("\"toolUseResult\":{\"agentId\":\"reader\"},", "")
+        .replace(
+            "\"tool_use_id\":\"call-b\"",
+            "\"is_error\":true,\"tool_use_id\":\"call-b\"",
+        );
+    let mut paths = vec![];
+    for (name, data) in [
+        ("review", failed),
+        ("agent-reader", CHILD.into()),
+        ("agent-other", CHILD.replace("reader", "other")),
+    ] {
+        paths.push(dir.path().join(format!("{name}.jsonl")));
+        fs::write(paths.last().unwrap(), data)?;
+    }
+    for order in [[0, 1, 2], [1, 2, 0], [1, 0, 2]] {
+        let mut store = Store::open(":memory:")?;
+        for i in order {
+            store.sync_file(&adapter, &paths[i], false)?;
+        }
+        let summary = store.session_for_export("claude:review")?.summary;
+        assert_eq!(summary.subagent_count, 0, "{order:?}");
     }
     Ok(())
 }
