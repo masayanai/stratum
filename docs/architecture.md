@@ -12,7 +12,7 @@ stratum/
 │   ├── stratum-types/      # Shared trajectory model, IPC/analytics/ingest traits, path normalization, shell spawn parser
 │   ├── stratum-adapters/   # 6 local harness adapters, Hugging Face dataset import/export, secret redaction
 │   ├── stratum-analytics/  # Pure-Rust phases, anomalies, MinHash/TF-IDF similarity, PAM clustering, narrative digests
-│   └── stratum-core/       # SQLite WAL v4 store, FTS5 search, bounded parallel sync, live watcher, lineage resolver
+│   └── stratum-core/       # SQLite WAL v5 store, FTS5 search, bounded parallel sync, live watcher, lineage resolver
 ├── src-tauri/              # Tauri v2 desktop binary (10 async IPC commands, window & event wiring)
 ├── ui/                     # React 19 + TypeScript + Vite frontend with @tanstack/react-virtual
 └── fixtures/               # Deterministic test fixtures and bundled 10-trace SWE sample
@@ -25,10 +25,10 @@ stratum/
 | `stratum-types` | `serde`, `serde_json`, `anyhow`, `shell-words` | Canonical wire structs (`SessionSummary`, `TrajectoryEvent`, `LineageEdge`, `SessionFilter`, `SessionProfile`), `HarnessAdapter` and `Analytics` traits, cross-platform `home_dir`/`project_key`/`normalize_cwd`, and non-executing `SpawnHint::from_shell`. |
 | `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `zstd`, `flate2`, `regex`, `time` | Auto-discovery and parsing for 6 local harnesses, HF dataset import/export, bundled SWE sample (`include_bytes!`), and pre-index/pre-export secret redaction. |
 | `stratum-analytics` | `stratum-types` (pure `std`) | 7-phase cognitive classifier, 5 behavioral anomaly detectors, 64-permutation MinHash + sparse TF-IDF cosine engine, medoid clustering, and English digest/TTS generator. |
-| `stratum-core` | `stratum-types`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `winapi-util` (Windows) | Schema v4 migrations, FTS5 indexing, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
+| `stratum-core` | `stratum-types`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `winapi-util` (Windows) | Schema v5 migrations, FTS5 indexing, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
 | `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2 | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 10 IPC handlers, and live `stratum://session-updated` emission. |
 
-## SQLite WAL Schema (v4) and Query Engine
+## SQLite WAL Schema (v5) and Query Engine
 
 `stratum-core` stores the index in a single bundled SQLite file configured with:
 
@@ -58,7 +58,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `session_analytics` | Precomputed `profile` (`SessionProfile`) and `insights` (`TrajectoryInsights`) keyed by `sessions(pk)`, with partial index `pending_profiles` (`WHERE profile IS NULL`) for incremental migration backfill. |
 | `database_cursors` | Per-session `(updated_ms, fingerprint)` revision cursors keyed by `sessions(pk)` for incremental SQLite sources (`opencode.db`). |
 
-### In-Place Migrations (v0 to v4)
+### In-Place Migrations (v0 to v5)
 
 `Store::open` upgrades existing databases inside an `IMMEDIATE` transaction without re-scanning unaffected logs:
 
@@ -66,6 +66,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 2. **v1 -> v2**: Creates `session_analytics`, marks existing sessions pending, creates covering index `by_cohort`, and backfills the first bounded batch.
 3. **v2 -> v3**: Normalizes Win32 verbatim prefixes (`\\?\`, `\\?\UNC\`) in `cwd` and adds `rollout_path` with `by_rollout`.
 4. **v3 -> v4**: Fixes case-insensitive `//?/unc/` normalization in `rollout_path`, re-resolves pending UNC captures, creates `database_cursors`, and invalidates cached `opencode.db` source stamps (`modified_ns = -1`) so per-session cursors populate on the next sync.
+5. **v4 -> v5**: Adds `invocations.requested` and rereads Codex and Claude Code logs once on the next sync, because the rules for what counts as a spawn changed. Sessions whose log files no longer exist keep their old rows.
 
 ## Bounded-Memory Parallel Ingestion and Live Watching
 
@@ -110,8 +111,10 @@ Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headles
    - `opencode run`
    - `pi -p` / `pi --print` / `pi --mode json`
    - `dsh --profile headless`
+
+   Commands that only print help or a version are ignored. Session flags follow each CLI: `-s` names a session for `opencode run` but selects a sandbox for `codex exec`.
 3. **Output Capture & Resolution (`stratum-core/src/lineage.rs`)**: Tool results for recorded invocations are scanned for `agent_id`, `session_id`/`thread_id`, and `rollout-*.jsonl` paths. Resolution runs bidirectionally on every commit batch in strict priority order:
-   - **Exact match (`confidence = 1.0`)**: Captured ID or normalized path matches `native_id`, `source_path`, or `rollout_path` of a local session in the target harness.
+   - **Exact match (`confidence = 1.0`)**: Captured ID or normalized path matches `native_id`, `source_path`, or `rollout_path` of a local session in the target harness. An ID that the command only printed cannot link a session that started more than 5 seconds before the call. An ID the command asked for (`--session-id`, `codex exec resume <id>`) can.
    - **Claude `fork-context-ref` (`confidence = 1.0`)**: Unique child session matching `parent_id` and the spawning `Agent`/`Task` message UUID.
    - **Heuristic match (`0.95` with matching model, `0.75` without)**: Local root session (`parent_id IS NULL`) of the target harness with identical normalized `cwd` and `started_at_ms` within `[start - 5s, end + 30s]`. Tied top scores are treated as ambiguous and left unresolved.
 

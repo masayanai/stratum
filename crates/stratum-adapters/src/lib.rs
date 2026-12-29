@@ -220,6 +220,11 @@ mod tests {
             r#"echo "claude -p --session-id child""#,
             r#"git commit -m "fix codex exec""#,
             "rg 'prefix ; claude -p example' .",
+            "codex exec --help",
+            "codex exec -h | head",
+            "codex --version; codex help exec",
+            "claude -p --help",
+            "opencode run --help && claude --print --version",
         ] {
             let kind = util::tool_call(
                 "call".into(),
@@ -240,7 +245,8 @@ mod tests {
         for command in [
             "dsh --profile headless --session-id child",
             "claude -p --session='child'",
-            "bash -lc 'codex exec -s child'",
+            "opencode run -s child",
+            "codex exec --help; claude -p --session-id child",
         ] {
             let kind = util::tool_call(
                 "call".into(),
@@ -251,6 +257,41 @@ mod tests {
                 matches!(kind, EventKind::ToolCall {spawn_hint: Some(hint), ..} if hint.native_id.as_deref()==Some("child")),
                 "{command}"
             );
+        }
+        // Codex has no session flag. `-s` selects its sandbox.
+        let id = "00000000-0000-4000-8000-000000000001";
+        for (command, expected) in [
+            ("bash -lc 'codex exec -s read-only'".into(), None),
+            ("codex exec --sandbox read-only -- --help".into(), None),
+            ("codex exec resume --last".into(), None),
+            (format!("codex exec resume {id} 'go on'"), Some(id)),
+            (format!("claude -p -r {id}"), Some(id)),
+            ("claude -p --resume title".into(), None),
+        ] {
+            let kind = util::tool_call(
+                "call".into(),
+                "bash".into(),
+                Some(&serde_json::json!({"command":command})),
+            );
+            assert!(
+                matches!(&kind, EventKind::ToolCall {spawn_hint: Some(hint), ..} if hint.native_id.as_deref()==expected),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_spawning_tools_are_subagent_calls() {
+        for name in ["Agent", "Task", "spawn_agent", "subagent", "subagent_fork"] {
+            assert_eq!(util::tool_category(name), ToolCategory::Subagent, "{name}");
+        }
+        for name in [
+            "SubagentHandback",
+            "get_command_or_subagent_output",
+            "stop_subagent",
+            "TaskOutput",
+        ] {
+            assert_ne!(util::tool_category(name), ToolCategory::Subagent, "{name}");
         }
     }
 

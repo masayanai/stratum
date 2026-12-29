@@ -217,3 +217,11 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("failed to run Stratum");
 }
+
+#[test]
+fn uses_a_separate_index_from_the_upstream_app() {
+    // The identifier selects the data directory. Upstream builds reject an
+    // index that this fork has migrated.
+    let config = include_str!("../tauri.conf.json");
+    assert!(config.contains(r#""identifier": "io.github.masayanai.stratum""#));
+}

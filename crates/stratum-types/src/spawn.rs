@@ -35,6 +35,36 @@ fn option<'a>(args: &'a [String], keys: &[&str]) -> Option<&'a str> {
     })
 }
 
+/// Options after a bare `--` belong to the prompt.
+fn asks_for_help(args: &[String]) -> bool {
+    args.first().is_some_and(|s| s == "help")
+        || args
+            .iter()
+            .take_while(|s| *s != "--")
+            .any(|s| matches!(s.as_str(), "--help" | "-h" | "--version" | "-V"))
+}
+
+/// The session a command names itself, either to create or to resume it.
+/// Short flags differ per CLI: `codex exec -s` selects a sandbox.
+fn requested_id(harness: HarnessKind, args: &[String]) -> Option<&str> {
+    let is_uuid = |id: &&str| {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+    };
+    match harness {
+        // Codex assigns new IDs itself and only accepts one to resume.
+        HarnessKind::Codex => option(args, &["resume"]).filter(is_uuid),
+        HarnessKind::OpenCode => option(args, &["--session", "-s"]),
+        HarnessKind::ClaudeCode => option(args, &["--session-id", "--session"])
+            .or_else(|| option(args, &["--resume", "-r"]).filter(is_uuid)),
+        _ => option(args, &["--session-id", "--session"]),
+    }
+    .filter(|id| !id.is_empty())
+}
+
 fn headless(cmd: &str, mut cwd: Option<String>) -> Option<SpawnHint> {
     // Split operators only outside quotes. In particular, quoted examples in
     // echo/printf and prompt strings must never become an invocation.
@@ -102,6 +132,9 @@ fn headless(cmd: &str, mut cwd: Option<String>) -> Option<SpawnHint> {
             }
             _ => continue,
         };
+        if asks_for_help(args) {
+            continue;
+        }
         if let Some(dir) = option(args, &["-C", "--cd", "--cwd", "--dir"]) {
             cwd = normalize_cwd(cwd.as_deref(), dir);
         }
@@ -109,9 +142,7 @@ fn headless(cmd: &str, mut cwd: Option<String>) -> Option<SpawnHint> {
             harness,
             cwd,
             model: option(args, &["-m", "--model"]).map(str::to_owned),
-            native_id: option(args, &["--session-id", "--session", "-s"])
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            native_id: requested_id(harness, args).map(str::to_owned),
             prompt: None,
         });
     }

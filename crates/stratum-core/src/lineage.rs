@@ -17,14 +17,15 @@ static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"((?:[a-zA-Z]:)?[\\/][^\s"']*[\\/]rollout-[^\s"']+\.jsonl)"#).unwrap()
 });
 
+/// Returns true when a result shows that a counted spawn never started a child.
 pub(crate) fn record(
     tx: &Connection,
     s: &SessionSummary,
     e: &TrajectoryEvent,
     payload: &EventFullPayload,
-) -> Result<()> {
+) -> Result<bool> {
     if s.source_kind != SourceKind::Local {
-        return Ok(());
+        return Ok(false);
     }
     match &e.kind {
         EventKind::ToolCall {
@@ -51,31 +52,36 @@ pub(crate) fn record(
                 .unwrap_or_default();
                 let Some(hint) = SpawnHint::from_shell(command.as_deref(), &args, s.cwd.as_deref())
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 hint
             } else {
-                return Ok(());
+                return Ok(false);
             };
             let end = e
                 .timestamp_ms
                 .map(|t| t.saturating_add(e.duration_ms.unwrap_or_default().max(0)));
             tx.execute(
-                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured)
-                VALUES(?,?,?,json_extract(?,'$'),?,?,?,?,?,?)",
+                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured,requested)
+                VALUES(?1,?2,?3,json_extract(?4,'$'),?5,?6,?7,?8,?9,?10,?10 IS NOT NULL)",
                 params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id])?;
         }
         EventKind::ToolResult {
             call_id,
             output_preview,
+            is_error,
             ..
         } if !call_id.is_empty() => {
-            let Some(native) = tx
-                .prepare_cached("SELECT native FROM invocations WHERE parent_id=? AND call_id=?")?
-                .query_row(params![s.id, call_id], |r| r.get::<_, bool>(0))
+            let Some((native, linked)) = tx
+                .prepare_cached(
+                    "SELECT native,edge IS NOT NULL FROM invocations WHERE parent_id=? AND call_id=?",
+                )?
+                .query_row(params![s.id, call_id], |r| {
+                    Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+                })
                 .optional()?
             else {
-                return Ok(());
+                return Ok(false);
             };
             let out = payload.output.as_deref().unwrap_or(output_preview);
             let captured = if native {
@@ -90,16 +96,36 @@ pub(crate) fn record(
             .or_else(|| SESSION_ID.captures(out).map(|c| c.get(1).unwrap().as_str()))
             .map(str::to_owned)
             .or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])));
+            // Claude reports the agent ID of every child it starts. An error
+            // without one means the call was denied or invalid.
+            if s.harness == HarnessKind::ClaudeCode
+                && native
+                && *is_error
+                && captured.is_none()
+                && !linked
+            {
+                tx.execute(
+                    "DELETE FROM invocations WHERE parent_id=? AND call_id=?",
+                    params![s.id, call_id],
+                )?;
+                return Ok(true);
+            }
+            // Printed IDs may belong to any session. Keep track of the ones the
+            // command itself asked for, which may legitimately be older.
             tx.execute(
-                "UPDATE invocations SET end_ms=coalesce(?,end_ms), captured=coalesce(?,captured)
-                WHERE parent_id=? AND call_id=?",
+                "UPDATE invocations SET end_ms=coalesce(?1,end_ms), captured=coalesce(?2,captured),
+                    requested=requested AND (?2 IS NULL OR ?2=captured)
+                WHERE parent_id=?3 AND call_id=?4",
                 params![e.timestamp_ms, captured, s.id, call_id],
             )?;
         }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
+
+// Clocks and log writers can disagree slightly about when a child started.
+const EARLY_MS: i64 = 5000;
 
 struct Invocation {
     parent: String,
@@ -111,6 +137,7 @@ struct Invocation {
     start: Option<i64>,
     end: Option<i64>,
     captured: Option<String>,
+    requested: bool,
 }
 
 impl Invocation {
@@ -131,15 +158,27 @@ impl Invocation {
             // An explicit ID rules out a conflicting heuristic, even before that child arrives.
             let child = tx
                 .query_row(
-                    "SELECT id FROM sessions WHERE harness=?1 AND id<>?2 AND source_kind='local'
+                    "SELECT id,started_at_ms FROM sessions WHERE harness=?1 AND id<>?2 AND source_kind='local'
                      AND pk IN (SELECT pk FROM sessions WHERE summary ->> 'native_id'=?3
                                 UNION ALL SELECT pk FROM sessions WHERE source_path=?3
                                 UNION ALL SELECT pk FROM sessions WHERE rollout_path=?3)",
                     params![self.target, self.parent, id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?;
-            let Some(child) = child else { return Ok(None) };
+            let Some((child, started)) = child else {
+                return Ok(None);
+            };
+            // A command can print the ID of any earlier session, such as when
+            // it searches old logs. It cannot have launched that session.
+            if !self.native
+                && !self.requested
+                && self
+                    .start
+                    .is_some_and(|start| started < start.saturating_sub(EARLY_MS))
+            {
+                return Ok(None);
+            }
             edge.child_session_id = child;
             edge.evidence_reason = format!(
                 "Matched {} {} in tool invocation",
@@ -191,7 +230,7 @@ impl Invocation {
         let mut rows = candidates.query(params![
             self.target,
             self.parent,
-            start.saturating_sub(5000),
+            start.saturating_sub(EARLY_MS),
             end.saturating_add(30000)
         ])?;
         let mut ambiguous = false;
@@ -244,7 +283,7 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             SELECT id,harness,summary ->> 'native_id' AS native_id,source_path,rollout_path,started_at_ms,parent_id
             FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND source_kind='local'
          )
-         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured FROM invocations
+         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,requested FROM invocations
          WHERE rowid IN (
             SELECT i.rowid FROM touched s JOIN invocations i ON i.parent_id=s.id
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.child_id=s.id
@@ -269,6 +308,7 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
                 start: r.get(6)?,
                 end: r.get(7)?,
                 captured: r.get(8)?,
+                requested: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

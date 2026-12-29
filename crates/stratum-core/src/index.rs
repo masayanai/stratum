@@ -202,6 +202,7 @@ pub(crate) fn write(tx: &Connection, session: &ParsedSession, append: bool) -> R
     // Most adapters supply the final previews in order. Reuse them directly.
     // Appends and clipped events must be analyzed as they appear in the index.
     let mut reload = append || !session.events.is_sorted_by_key(|event| event.index);
+    let mut unstarted = 0;
     for event in &session.events {
         let mut payload = payloads
             .remove(&event.index)
@@ -215,7 +216,7 @@ pub(crate) fn write(tx: &Connection, session: &ParsedSession, append: bool) -> R
             });
         let (preview, clipped) = prepare(event, &mut payload, &mut body)?;
         reload |= clipped;
-        crate::lineage::record(tx, &summary, event, &payload)?;
+        unstarted += u32::from(crate::lineage::record(tx, &summary, event, &payload)?);
         let key = insert.insert(params![id, event.index, preview])?;
         if payload.raw.is_some()
             || payload.output.is_some()
@@ -236,6 +237,14 @@ pub(crate) fn write(tx: &Connection, session: &ParsedSession, append: bool) -> R
     }
     drop((body, encoded));
     ensure!(payloads.is_empty(), "payload without matching event");
+    if unstarted > 0 {
+        // Appends resume from the stored count, so correct it there too.
+        summary.subagent_count = summary.subagent_count.saturating_sub(unstarted);
+        tx.execute(
+            "UPDATE sessions SET summary=? WHERE pk=?",
+            params![serde_json::to_string(&summary)?, pk],
+        )?;
+    }
     let stored;
     let previews = if reload {
         stored = profiles::events(tx, id)?;

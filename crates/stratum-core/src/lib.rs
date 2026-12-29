@@ -54,7 +54,7 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(
-            (0..=4).contains(&version),
+            (0..=5).contains(&version),
             "unsupported index version {version}"
         );
         if version < 1 {
@@ -69,6 +69,12 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(include_str!("v4.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("v5.sql"))?;
+        }
+        if version < 4 {
+            // Resolution needs the current schema, so it follows every migration.
             // Revisit captures already indexed before the corrected key existed.
             let ids = tx
                 .prepare(
@@ -114,7 +120,7 @@ fn reader_and_writer_allow_five_seconds_for_contention() -> Result<()> {
 }
 
 #[test]
-fn migrates_populated_v0_without_reindexing_sources() -> Result<()> {
+fn migrates_populated_v0_in_place() -> Result<()> {
     use stratum_types::*;
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("stratum.sqlite3");
@@ -149,7 +155,7 @@ fn migrates_populated_v0_without_reindexing_sources() -> Result<()> {
         let db = &store.db;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            4
+            5
         );
         assert_eq!(
             db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
@@ -187,6 +193,57 @@ fn migrates_populated_v0_without_reindexing_sources() -> Result<()> {
     assert!(store
         .search_global("hello", &Default::default(), None)?
         .is_empty());
+    Ok(())
+}
+
+#[test]
+fn v5_rereads_grown_codex_and_claude_logs_from_the_start() -> Result<()> {
+    use stratum_adapters::{claude_code::ClaudeCode, codex::Codex, pi::PiAdapter};
+    use stratum_types::HarnessAdapter;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let logs: [(&dyn HarnessAdapter, _, _); 3] = [
+        (
+            &Codex(root.into()),
+            root.join("rollout-main.jsonl"),
+            include_str!("../../../fixtures/codex/rollout-main.jsonl"),
+        ),
+        (
+            &ClaudeCode(root.into()),
+            root.join("review.jsonl"),
+            include_str!("../../../fixtures/claude_code/review.jsonl"),
+        ),
+        (
+            &PiAdapter,
+            root.join("pi.jsonl"),
+            include_str!("../../../fixtures/pi/pi-session.jsonl"),
+        ),
+    ];
+    let path = root.join("index.sqlite");
+    let mut store = Store::open(&path)?;
+    for (adapter, log, text) in &logs {
+        std::fs::write(log, text)?;
+        store.sync_file(*adapter, log, false)?;
+    }
+    // Return the index to v4 with a count from the old rules.
+    store.db.execute_batch(
+        "ALTER TABLE invocations DROP COLUMN requested;
+         UPDATE sessions SET summary=json_set(summary,'$.subagent_count',9);
+         PRAGMA user_version = 4;",
+    )?;
+    drop(store);
+    let mut store = Store::open(&path)?;
+    for ((adapter, log, text), reread) in logs.iter().zip([true, true, false]) {
+        // A live log can also have grown while the app was closed.
+        std::fs::write(log, format!("{text}\n"))?;
+        store.sync_file(*adapter, log, false)?;
+        let count: u32 = store.db.query_row(
+            "SELECT subagent_count FROM sessions WHERE source_path=?",
+            [log.to_str()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count < 9, reread, "{}", log.display());
+    }
     Ok(())
 }
 

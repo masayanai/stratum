@@ -14,7 +14,7 @@ stratum/
 │   ├── stratum-types/      # 共有軌跡モデル、各種トレイト（IPC、分析、取り込み）、パス正規化、シェル起動検出
 │   ├── stratum-adapters/   # 6 ハーネスのアダプタ、Hugging Face データセット入出力、機密情報伏字化
 │   ├── stratum-analytics/  # 純 Rust 製の認知フェーズ分類、異常検出、MinHash/TF-IDF 類似度、PAM クラスタリング、要約生成
-│   └── stratum-core/       # SQLite WAL v4 ストア、FTS5 検索、有界並列同期、ライブ監視、系譜解決
+│   └── stratum-core/       # SQLite WAL v5 ストア、FTS5 検索、有界並列同期、ライブ監視、系譜解決
 ├── src-tauri/              # Tauri v2 デスクトップバイナリ（10 個の非同期 IPC コマンド、ウィンドウおよびイベント制御）
 ├── ui/                     # React 19、TypeScript、Vite、@tanstack/react-virtual によるフロントエンド
 └── fixtures/               # 決定的なテストフィクスチャおよび同梱の 10 件 SWE サンプル
@@ -27,10 +27,10 @@ stratum/
 | `stratum-types` | `serde`、`serde_json`、`anyhow`、`shell-words` | 通信用の共有型（`SessionSummary`、`TrajectoryEvent`、`LineageEdge`、`SessionFilter`、`SessionProfile`）、`HarnessAdapter` と `Analytics` トレイト、OS 横断のパス関数（`home_dir`、`project_key`、`normalize_cwd`）、非実行型の `SpawnHint::from_shell`。 |
 | `stratum-adapters` | `stratum-types`、`rusqlite`、`parquet`、`zstd`、`flate2`、`regex`、`time` | 6 種のローカルハーネスに対する自動検出と解析、Hugging Face データセットの入出力、`include_bytes!` によるサンプル同梱、索引化前およびエクスポート前の機密情報伏字化。 |
 | `stratum-analytics` | `stratum-types`（標準ライブラリのみ） | 7 段階の認知フェーズ分類、5 種類の行動異常検出、64 置換 MinHash と疎 TF-IDF コサイン類似度、メドイドクラスタリング、英語の要約文および音声読み上げ用テキストの生成。 |
-| `stratum-core` | `stratum-types`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`winapi-util`（Windows のみ） | スキーマ v4 への移行、FTS5 索引、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
+| `stratum-core` | `stratum-types`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`winapi-util`（Windows のみ） | スキーマ v5 への移行、FTS5 索引、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
 | `src-tauri`（`stratum`） | 上記 4 ライブラリクレート、`tauri` v2 | デスクトップアプリの起動処理、`AppState`（直列化した書き込み接続 `Arc<Mutex<Store>>` とリクエストごとの読み取り接続）、10 個の IPC ハンドラ、`stratum://session-updated` イベントの送出。 |
 
-## SQLite WAL スキーマ v4 とクエリエンジン
+## SQLite WAL スキーマ v5 とクエリエンジン
 
 `stratum-core` は同梱 SQLite を用いて単一ファイルへ索引を格納する。接続設定では以下の PRAGMA を有効にする。
 
@@ -47,7 +47,7 @@ stratum/
 
 ### テーブルとビューの構成
 
-スキーマ v4 を構成するテーブルとビューは次の通りである。
+スキーマ v5 を構成するテーブルとビューは次の通りである。
 
 | オブジェクト | 役割 |
 | --- | --- |
@@ -62,7 +62,7 @@ stratum/
 | `session_analytics` | 事前計算済みの `profile`（`SessionProfile`）と `insights`（`TrajectoryInsights`）を `sessions(pk)` ごとに保持する。未計算行を追跡する部分インデックス `pending_profiles`（`WHERE profile IS NULL`）を備える。 |
 | `database_cursors` | SQLite データベース形式の取得元（`opencode.db`）向けに、セッション単位の更新カーソル `(updated_ms, fingerprint)` を `sessions(pk)` ごとに保持する。 |
 
-### スキーマのインプレース移行（v0 から v4）
+### スキーマのインプレース移行（v0 から v5）
 
 `Store::open` は起動時に `IMMEDIATE` トランザクション内で古い索引を順次移行し、影響を受けないログの再解析を省く。
 
@@ -70,6 +70,7 @@ stratum/
 2. **v1 から v2**：`session_analytics` と `by_cohort` を作成し、既存セッションを未計算として登録したうえで最初の有界バッチをバックフィルする。
 3. **v2 から v3**：Win32 逐語的パス接頭辞（`\\?\`、`\\?\UNC\`）を `cwd` で正規化し、`rollout_path` と `by_rollout` を追加する。
 4. **v3 から v4**：`rollout_path` の大文字小文字を区別しない `//?/unc/` 正規化を修正し、保留中の UNC キャプチャを再解決する。あわせて `database_cursors` を作成し、`opencode.db` の `sources.modified_ns` を `-1` に更新して次回同期でセッション単位カーソルを構築する。
+5. **v4 から v5**：`invocations.requested` を追加する。起動とみなす条件が変わったため、次回同期で Codex と Claude Code のログを一度だけ先頭から読み直す。ログファイルが既に存在しないセッションは以前の行を保持する。
 
 ## 有界メモリの並列同期とライブ監視
 
@@ -116,8 +117,10 @@ Stratum はシェルコマンドを一切実行せず、コマンド文字列と
    - `opencode run`
    - `pi -p`、`pi --print`、`pi --mode json`
    - `dsh --profile headless`
+
+   ヘルプやバージョンを表示するだけのコマンドは無視する。セッション指定のフラグは CLI ごとに解釈する。`-s` は `opencode run` ではセッション ID だが、`codex exec` ではサンドボックスの指定である。
 3. **出力からの識別子抽出と双方向解決**（`stratum-core/src/lineage.rs`）：記録済み呼び出しのツール結果から `agent_id`、`session_id`、`thread_id`、`rollout-*.jsonl` パスを抽出する。すべてのコミットバッチで親子双方向の再解決を次の優先順で実行する。
-   - **完全一致（一致度 `1.0`）**：抽出した識別子または正規化パスが、対象ハーネスのローカルセッションの `native_id`、`source_path`、`rollout_path` のいずれかに一致する。
+   - **完全一致（一致度 `1.0`）**：抽出した識別子または正規化パスが、対象ハーネスのローカルセッションの `native_id`、`source_path`、`rollout_path` のいずれかに一致する。出力に表示されただけの識別子は、呼び出しの 5 秒より前に開始したセッションには結び付けない。コマンド自身が指定した識別子（`--session-id`、`codex exec resume <id>`）は対象外とする。
    - **Claude Code の `fork-context-ref`（一致度 `1.0`）**：親セッション ID と起動元 `Agent` または `Task` メッセージ UUID に一意に一致する子セッションを結ぶ。
    - **時間窓と作業ディレクトリによる推定（モデル一致時は `0.95`、それ以外は `0.75`）**：対象ハーネスのローカルルートセッション（`parent_id IS NULL`）のうち、正規化済み `cwd` が一致し、`started_at_ms` が `[start - 5s, end + 30s]` に収まる候補を選ぶ。最高スコアの候補が複数ある場合は曖昧として採用しない。
 

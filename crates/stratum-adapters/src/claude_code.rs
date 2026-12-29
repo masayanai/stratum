@@ -143,7 +143,7 @@ impl HarnessAdapter for ClaudeCode {
                     == 1
             });
             for block in blocks {
-                let event = match block["type"].as_str() {
+                let mut event = match block["type"].as_str() {
                     Some("thinking") => EventKind::Reasoning {
                         content: content(&block["thinking"]),
                         summary: None,
@@ -180,6 +180,15 @@ impl HarnessAdapter for ClaudeCode {
                         }
                     }
                 };
+                // A fork opens with a copy of the call that created it. No subagent
+                // can spawn anything before it has received its own prompt.
+                if agent.is_some() && session.summary.title == session.summary.native_id {
+                    if let EventKind::ToolCall { category, .. } = &mut event {
+                        if *category == ToolCategory::Subagent {
+                            *category = ToolCategory::Other;
+                        }
+                    }
+                }
                 let spawn = matches!(
                     event,
                     EventKind::ToolCall {

@@ -618,7 +618,7 @@ fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Re
 
 #[test]
 fn shell_session_flags_resolve_exact_children_without_output() -> Result<()> {
-    for flag in ["--session-id 'actual'", "--session=actual", "-s actual"] {
+    for flag in ["--session-id 'actual'", "--session=actual"] {
         let mut store = Store::open(":memory:")?;
         let mut parent = caller(&format!("cd ../repo && claude -p {flag}"));
         parent.summary.harness = HarnessKind::DeepseekHarness;
@@ -630,6 +630,80 @@ fn shell_session_flags_resolve_exact_children_without_output() -> Result<()> {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].child_session_id, "claude:actual");
         assert_eq!(edges[0].confidence, 1.0);
+    }
+    Ok(())
+}
+
+fn printed(text: &str) -> TrajectoryEvent {
+    event(
+        5,
+        EventKind::ToolResult {
+            call_id: "a".into(),
+            tool_name: "Bash".into(),
+            is_error: false,
+            exit_code: Some(0),
+            output_preview: text.into(),
+            output_byte_len: text.len(),
+            has_more: false,
+            diff_preview: None,
+        },
+    )
+}
+
+#[test]
+fn printed_ids_never_link_sessions_that_started_before_the_call() -> Result<()> {
+    // The call starts at 100 s and output from it may name any session.
+    for (started, linked) in [(94_999, false), (95_000, true), (130_000, true)] {
+        for parent_first in [true, false] {
+            let mut store = Store::open(":memory:")?;
+            let mut parent = caller("cd ../repo && codex exec");
+            parent.events.push(printed("session id: seen"));
+            let child = candidate(HarnessKind::Codex, "seen", started);
+            let order = if parent_first {
+                [parent, child]
+            } else {
+                [child, parent]
+            };
+            for session in order {
+                store.upsert_sessions(&[session])?;
+            }
+            let edges = store.get_lineage_tree("codex:parent")?.edges;
+            assert_eq!(edges.len(), usize::from(linked), "{started}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result<()> {
+    let id = "00000000-0000-4000-8000-000000000001";
+    for (output, linked) in [
+        (format!("session id: {id}"), true),
+        ("no id here".into(), true),
+        ("session id: other".into(), false),
+    ] {
+        let mut store = Store::open(":memory:")?;
+        let mut parent = caller(&format!("codex exec resume {id} 'continue'"));
+        parent.events.push(printed(&output));
+        store.upsert_sessions(&[
+            parent,
+            candidate(HarnessKind::Codex, id, 1),
+            candidate(HarnessKind::Codex, "other", 1),
+        ])?;
+        let edges = store.get_lineage_tree("codex:parent")?.edges;
+        assert_eq!(edges.len(), usize::from(linked), "{output}");
+    }
+    Ok(())
+}
+
+#[test]
+fn help_output_is_not_a_launch() -> Result<()> {
+    for command in ["codex exec --help", "codex exec -h; codex --version"] {
+        let mut store = Store::open(":memory:")?;
+        let mut parent = caller(&format!("cd ../repo && {command}"));
+        parent.events.push(printed("session id: nearby"));
+        store.upsert_sessions(&[parent, candidate(HarnessKind::Codex, "nearby", 101_000)])?;
+        assert!(store.get_lineage_tree("codex:parent")?.edges.is_empty());
     }
     Ok(())
 }

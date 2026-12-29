@@ -38,9 +38,9 @@ Stratum runs natively on **macOS** (`.app` / `.dmg`), **Windows 10/11** (`.exe` 
 
 | Platform | Local SQLite Index Location |
 | --- | --- |
-| **macOS** | `~/Library/Application Support/app.stratum.desktop/stratum.sqlite3` |
-| **Windows** | `%LOCALAPPDATA%\app.stratum.desktop\stratum.sqlite3` |
-| **Linux** | `$XDG_DATA_HOME/app.stratum.desktop/stratum.sqlite3` (fallback `~/.local/share/app.stratum.desktop/stratum.sqlite3`) |
+| **macOS** | `~/Library/Application Support/io.github.masayanai.stratum/stratum.sqlite3` |
+| **Windows** | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` |
+| **Linux** | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3` (fallback `~/.local/share/io.github.masayanai.stratum/stratum.sqlite3`) |
 
 Stratum upgrades the SQLite index in place up to schema `user_version = 4` on launch. The local index stores session prompts, tool outputs, and imported datasets; treat it as sensitive local data.
 
