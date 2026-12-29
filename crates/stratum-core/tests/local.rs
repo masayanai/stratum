@@ -533,9 +533,11 @@ fn handbacks_and_copied_fork_calls_are_not_spawns() -> Result<()> {
     let mut store = Store::open(":memory:")?;
     // The copied call may arrive in a later read than what precedes it.
     let thought = serde_json::json!({"type":"thinking","thinking":"Split the work."});
+    let empty = serde_json::json!({"type":"text","text":""});
+    let empty = claude_row(agent, 1, "user", empty);
     let thought = claude_row(agent, 1, "assistant", thought);
     let mut data = String::new();
-    for chunk in [fork, &thought, &copied, &rest] {
+    for chunk in [fork, &thought, &empty, &copied, &rest] {
         data += chunk;
         fs::write(&path, &data)?;
         store.sync_file(&adapter, &path, false)?;

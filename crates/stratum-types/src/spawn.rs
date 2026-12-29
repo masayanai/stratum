@@ -115,16 +115,17 @@ pub enum Continues {
     Any,
 }
 
+fn is_uuid(id: &&str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 /// The session a command names itself, either to create or to resume it.
 /// Short flags differ per CLI: `codex exec -s` selects a sandbox.
 fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continues) {
-    let is_uuid = |id: &&str| {
-        id.len() == 36
-            && id.bytes().enumerate().all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => b.is_ascii_hexdigit(),
-            })
-    };
     let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
     let args = &args[..end];
     let has = |flags: &[&str]| args.iter().any(|s| flags.contains(&s.as_str()));
@@ -159,9 +160,16 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
         ),
     };
     let id = id.filter(|id| !id.is_empty());
-    // Claude refuses to reuse an ID given for a new session.
-    if harness == HarnessKind::ClaudeCode && option(args, &["--session-id"]).is_some() {
-        return (id, Continues::Nothing);
+    if harness == HarnessKind::ClaudeCode {
+        let created = option(args, &["--session-id"]);
+        // A fork gets a new ID, but its log may repeat older messages.
+        if resumes && has(&["--fork-session"]) {
+            return (created, Continues::Any);
+        }
+        // Claude refuses to reuse an ID given for a new session.
+        if created.is_some() {
+            return (created, Continues::Nothing);
+        }
     }
     let continues = match (id, resumes) {
         (Some(_), _) => Continues::Named,
@@ -250,7 +258,11 @@ fn headless(cmd: &str, mut cwd: Option<String>) -> Option<ShellLaunch> {
                 harness,
                 cwd,
                 model: option(args, &["-m", "--model"]).map(str::to_owned),
-                native_id: native_id.map(str::to_owned),
+                // CLIs accept UUIDs in any case and log them in lowercase.
+                native_id: native_id.map(|id| match is_uuid(&id) {
+                    true => id.to_ascii_lowercase(),
+                    false => id.to_owned(),
+                }),
                 prompt: None,
             },
             continues,

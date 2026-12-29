@@ -111,7 +111,7 @@ pub(crate) fn record(
             let name = captured.as_deref().and_then(|id| id.rsplit('/').next());
             tx.execute(
                 "UPDATE invocations SET end_ms=coalesce(?1,end_ms), captured=coalesce(?2,captured),
-                    continues=CASE WHEN continues=?5 AND instr(?6,captured)=0 THEN 0 ELSE continues END
+                    continues=CASE WHEN continues=?5 AND instr(lower(?6),lower(captured))=0 THEN 0 ELSE continues END
                 WHERE parent_id=?3 AND call_id=?4",
                 params![
                     e.timestamp_ms,

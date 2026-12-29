@@ -619,20 +619,25 @@ fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Re
 #[test]
 fn shell_session_flags_resolve_exact_children_without_output() -> Result<()> {
     // `--session-id` creates a session, so an older one with that ID is unrelated.
-    for (flag, older) in [("--session-id 'actual'", false), ("--session=actual", true)] {
+    let id = "00000000-0000-4000-8000-00000000000a";
+    for (flag, older) in [
+        (format!("--session-id '{id}'"), false),
+        (format!("--resume {id}"), true),
+        (format!("--resume={}", id.to_uppercase()), true),
+    ] {
         let mut store = Store::open(":memory:")?;
         let mut parent = caller(&format!("cd ../repo && claude -p {flag}"));
         parent.summary.harness = HarnessKind::DeepseekHarness;
         parent.summary.id = "dsh:parent".into();
         store.upsert_sessions(&[parent, candidate(HarnessKind::ClaudeCode, "guess", 100_000)])?;
         assert!(store.get_lineage_tree("dsh:parent")?.edges.is_empty());
-        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, "actual", 1)])?;
+        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, id, 1)])?;
         let edges = store.get_lineage_tree("dsh:parent")?.edges;
         assert_eq!(edges.len(), usize::from(older), "{flag}");
-        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, "actual", 101_000)])?;
+        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, id, 101_000)])?;
         let edges = store.get_lineage_tree("dsh:parent")?.edges;
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].child_session_id, "claude:actual");
+        assert_eq!(edges[0].child_session_id, format!("claude:{id}"));
         assert_eq!(edges[0].confidence, 1.0);
     }
     Ok(())
@@ -681,9 +686,11 @@ fn printed_ids_never_link_sessions_that_started_before_the_call() -> Result<()> 
 
 #[test]
 fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result<()> {
-    let id = "00000000-0000-4000-8000-000000000001";
+    let id = "00000000-0000-4000-8000-00000000000b";
+    let upper = id.to_uppercase();
     for (target, output, linked) in [
         (id, format!("session id: {id}"), true),
+        (&upper, format!("session id: {id}"), true),
         (id, format!("/logs/rollout-{id}.jsonl"), true),
         (id, format!("/{id}/rollout-other.jsonl"), false),
         (id, "no id here".into(), true),

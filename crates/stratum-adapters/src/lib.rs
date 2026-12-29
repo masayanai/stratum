@@ -259,7 +259,7 @@ mod tests {
             );
         }
         // Codex has no session flag. `-s` selects its sandbox.
-        let id = "00000000-0000-4000-8000-000000000001";
+        let id = "00000000-0000-4000-8000-00000000000a";
         for (command, expected) in [
             ("bash -lc 'codex exec -s read-only'".into(), None),
             ("codex exec --sandbox read-only -- --help".into(), None),
@@ -274,6 +274,15 @@ mod tests {
                 Some(id),
             ),
             (format!("codex exec resume --last {id}x"), None),
+            (
+                format!("codex exec resume {} go", id.to_uppercase()),
+                Some(id),
+            ),
+            (format!("claude -p --resume {id} --fork-session go"), None),
+            (
+                format!("claude -p --resume title --fork-session --session-id {id} go"),
+                Some(id),
+            ),
             (format!("claude -p -r {id}"), Some(id)),
             ("claude -p --resume title".into(), None),
         ] {

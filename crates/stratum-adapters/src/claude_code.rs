@@ -231,11 +231,18 @@ fn awaits_prompt(path: &Path, offset: u64) -> Result<bool> {
             return Ok(true);
         }
         let body = &row["message"]["content"];
-        let blocks = body.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        if at < offset
-            && row["type"] == "user"
-            && (body.is_string() || blocks.iter().any(|block| block["text"].is_string()))
-        {
+        let blocks = body
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(body));
+        // The same blocks that become a `UserPrompt` event.
+        let prompt = |block: &Value| {
+            !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "tool_use" | "tool_result")
+            ) && string(block).or_else(|| string(&block["text"])).is_some()
+        };
+        if at < offset && row["type"] == "user" && blocks.iter().any(prompt) {
             return Ok(false);
         }
         at += line.len() as u64;
