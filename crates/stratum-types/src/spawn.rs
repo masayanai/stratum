@@ -91,15 +91,12 @@ const CODEX_VALUES: &[&str] = &[
     "--web-search",
 ];
 
-/// Arguments after `codex exec resume`, if that is the subcommand.
-fn codex_resume(args: &[String]) -> Option<&[String]> {
-    let mut at = args.iter().position(|s| s == "exec")? + 1;
+/// Splits at the first `codex exec` argument that is neither an option nor its value.
+fn codex_operand(args: &[String]) -> Option<(&str, &[String])> {
+    let mut at = 0;
     while let Some(arg) = args.get(at) {
-        if arg == "resume" {
-            return Some(&args[at + 1..]);
-        }
         if !arg.starts_with('-') || arg == "-" {
-            return None;
+            return Some((arg, &args[at + 1..]));
         }
         at += 1 + usize::from(CODEX_VALUES.contains(&arg.as_str()));
     }
@@ -134,11 +131,14 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
     let (id, resumes) = match harness {
         // Codex assigns new IDs itself and only accepts one to resume.
         HarnessKind::Codex => {
-            let resume = codex_resume(args);
+            let exec = args.iter().position(|s| s == "exec");
+            let resume = exec
+                .and_then(|exec| codex_operand(&args[exec + 1..]))
+                .filter(|(command, _)| *command == "resume");
             (
                 resume
-                    .and_then(|rest| rest.first())
-                    .map(String::as_str)
+                    .and_then(|(_, rest)| codex_operand(rest))
+                    .map(|(id, _)| id)
                     .filter(is_uuid),
                 resume.is_some(),
             )
@@ -159,6 +159,10 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
         ),
     };
     let id = id.filter(|id| !id.is_empty());
+    // Claude refuses to reuse an ID given for a new session.
+    if harness == HarnessKind::ClaudeCode && option(args, &["--session-id"]).is_some() {
+        return (id, Continues::Nothing);
+    }
     let continues = match (id, resumes) {
         (Some(_), _) => Continues::Named,
         (None, true) => Continues::Any,

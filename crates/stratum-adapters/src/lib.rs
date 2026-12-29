@@ -269,6 +269,11 @@ mod tests {
             (format!("codex exec -C resume {id}"), None),
             (format!("codex exec 'fix it' resume {id}"), None),
             (format!("codex exec -m tiny --json resume {id}"), Some(id)),
+            (
+                format!("codex exec resume --json -m tiny {id} go"),
+                Some(id),
+            ),
+            (format!("codex exec resume --last {id}x"), None),
             (format!("claude -p -r {id}"), Some(id)),
             ("claude -p --resume title".into(), None),
         ] {

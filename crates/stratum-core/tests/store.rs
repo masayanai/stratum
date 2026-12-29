@@ -618,7 +618,8 @@ fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Re
 
 #[test]
 fn shell_session_flags_resolve_exact_children_without_output() -> Result<()> {
-    for flag in ["--session-id 'actual'", "--session=actual"] {
+    // `--session-id` creates a session, so an older one with that ID is unrelated.
+    for (flag, older) in [("--session-id 'actual'", false), ("--session=actual", true)] {
         let mut store = Store::open(":memory:")?;
         let mut parent = caller(&format!("cd ../repo && claude -p {flag}"));
         parent.summary.harness = HarnessKind::DeepseekHarness;
@@ -626,6 +627,9 @@ fn shell_session_flags_resolve_exact_children_without_output() -> Result<()> {
         store.upsert_sessions(&[parent, candidate(HarnessKind::ClaudeCode, "guess", 100_000)])?;
         assert!(store.get_lineage_tree("dsh:parent")?.edges.is_empty());
         store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, "actual", 1)])?;
+        let edges = store.get_lineage_tree("dsh:parent")?.edges;
+        assert_eq!(edges.len(), usize::from(older), "{flag}");
+        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, "actual", 101_000)])?;
         let edges = store.get_lineage_tree("dsh:parent")?.edges;
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].child_session_id, "claude:actual");
@@ -681,18 +685,22 @@ fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result
     for (target, output, linked) in [
         (id, format!("session id: {id}"), true),
         (id, format!("/logs/rollout-{id}.jsonl"), true),
+        (id, format!("/{id}/rollout-other.jsonl"), false),
         (id, "no id here".into(), true),
         (id, "session id: other".into(), false),
         ("--last", "session id: other".into(), true),
         ("--last", "no id here".into(), false),
     ] {
         let mut store = Store::open(":memory:")?;
+        let mut elsewhere = candidate(HarnessKind::Codex, "elsewhere", 1);
+        elsewhere.summary.source_path = format!("/{id}/rollout-other.jsonl");
         let mut parent = caller(&format!("codex exec resume {target} 'continue'"));
         parent.events.push(printed(&output));
         store.upsert_sessions(&[
             parent,
             candidate(HarnessKind::Codex, id, 1),
             candidate(HarnessKind::Codex, "other", 1),
+            elsewhere,
         ])?;
         let edges = store.get_lineage_tree("codex:parent")?.edges;
         assert_eq!(edges.len(), usize::from(linked), "{output}");

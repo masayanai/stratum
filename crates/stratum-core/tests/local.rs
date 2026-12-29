@@ -627,6 +627,8 @@ fn two_forks_of_a_failed_call_are_ambiguous_in_any_order() -> Result<()> {
         }
         let summary = store.session_for_export("claude:review")?.summary;
         assert_eq!(summary.subagent_count, 0, "{order:?}");
+        let edges = store.get_lineage_tree("claude:review")?.edges;
+        assert!(edges.is_empty(), "{order:?}");
     }
     Ok(())
 }
