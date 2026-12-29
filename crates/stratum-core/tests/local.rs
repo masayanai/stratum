@@ -491,7 +491,9 @@ fn a_denied_agent_call_is_not_counted_even_when_the_result_is_appended() -> Resu
     let start = claude_row(None, 1, "user", prompt())
         + &claude_row(None, 2, "assistant", tool_use("denied", "Agent"))
         + &claude_row(None, 3, "assistant", tool_use("started", "Agent"));
-    let results = claude_row(None, 4, "user", tool_result("denied", true))
+    let mut denied = tool_result("denied", true);
+    denied["content"] = "Permission denied for session_id: lead".into();
+    let results = claude_row(None, 4, "user", denied)
         + &claude_row(None, 5, "user", tool_result("started", false));
     let later = claude_row(None, 6, "assistant", prompt());
     let mut store = Store::open(":memory:")?;
@@ -519,7 +521,7 @@ fn a_denied_agent_call_is_not_counted_even_when_the_result_is_appended() -> Resu
 fn handbacks_and_copied_fork_calls_are_not_spawns() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let adapter = Appending::new(dir.path());
-    let fork = "{\"type\":\"fork-context-ref\",\"agentId\":\"fork\",\"parentSessionId\":\"lead\",\"parentLastUuid\":\"x\"}\n";
+    let fork = "\n{\"type\":\"fork-context-ref\",\"agentId\":\"fork\",\"parentSessionId\":\"lead\",\"parentLastUuid\":\"x\"}\n";
     let agent = Some("fork");
     let copied = claude_row(agent, 2, "assistant", tool_use("call", "Agent"))
         + &claude_row(agent, 2, "user", tool_result("call", false));

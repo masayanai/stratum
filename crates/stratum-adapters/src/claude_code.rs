@@ -220,14 +220,22 @@ fn awaits_prompt(path: &Path, offset: u64) -> Result<bool> {
     let mut input = BufReader::new(File::open(path)?);
     let mut line = Vec::new();
     let mut at = 0;
+    let mut fork = false;
     loop {
         line.clear();
         input.read_until(b'\n', &mut line)?;
         let row = serde_json::from_slice::<Value>(&line).unwrap_or_default();
-        if at == 0 && row["type"] != "fork-context-ref" {
-            return Ok(false);
+        if line.last() != Some(&b'\n') {
+            return Ok(fork || row["type"] == "fork-context-ref");
         }
-        if line.last() != Some(&b'\n') || (at > 0 && at >= offset) {
+        // The reader skips malformed lines too.
+        if !fork && !row.is_null() {
+            if row["type"] != "fork-context-ref" {
+                return Ok(false);
+            }
+            fork = true;
+        }
+        if fork && at >= offset {
             return Ok(true);
         }
         let body = &row["message"]["content"];

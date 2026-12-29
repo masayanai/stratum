@@ -685,18 +685,18 @@ fn printed_ids_never_link_sessions_that_started_before_the_call() -> Result<()> 
 }
 
 #[test]
-fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result<()> {
+fn a_resumed_session_may_be_older_whatever_else_the_command_prints() -> Result<()> {
     let id = "00000000-0000-4000-8000-00000000000b";
     let upper = id.to_uppercase();
-    for (target, output, linked) in [
-        (id, format!("session id: {id}"), true),
-        (&upper, format!("session id: {id}"), true),
-        (id, format!("/logs/rollout-{id}.jsonl"), true),
-        (id, format!("/{id}/rollout-other.jsonl"), false),
-        (id, "no id here".into(), true),
-        (id, "session id: other".into(), false),
-        ("--last", "session id: other".into(), true),
-        ("--last", "no id here".into(), false),
+    for (target, output, child) in [
+        (id, format!("session id: {id}"), Some(id)),
+        (&upper, format!("session id: {id}"), Some(id)),
+        (id, format!("/logs/rollout-{id}.jsonl"), Some(id)),
+        (id, format!("/{id}/rollout-other.jsonl"), Some(id)),
+        (id, "no id here".into(), Some(id)),
+        (id, "session id: other".into(), Some(id)),
+        ("--last", "session id: other".into(), Some("other")),
+        ("--last", "no id here".into(), None),
     ] {
         let mut store = Store::open(":memory:")?;
         let mut elsewhere = candidate(HarnessKind::Codex, "elsewhere", 1);
@@ -710,7 +710,22 @@ fn a_resumed_session_may_be_older_but_a_different_printed_id_may_not() -> Result
             elsewhere,
         ])?;
         let edges = store.get_lineage_tree("codex:parent")?.edges;
-        assert_eq!(edges.len(), usize::from(linked), "{output}");
+        let linked: Vec<_> = edges.iter().map(|e| &e.child_session_id[6..]).collect();
+        assert_eq!(linked, Vec::from_iter(child), "{output}");
+    }
+    // Claude can continue a session under a new ID, but not under an old one.
+    for (started, linked) in [(1, false), (101_000, true)] {
+        let mut store = Store::open(":memory:")?;
+        let mut parent = caller(&format!("claude -p --resume {id} 'continue'"));
+        parent.events.push(printed("session_id: other"));
+        store.upsert_sessions(&[
+            parent,
+            candidate(HarnessKind::ClaudeCode, id, 1),
+            candidate(HarnessKind::ClaudeCode, "other", started),
+        ])?;
+        let edges = store.get_lineage_tree("codex:parent")?.edges;
+        assert_eq!(edges.len(), usize::from(linked));
+        assert!(edges.iter().all(|e| e.child_session_id == "claude:other"));
     }
     Ok(())
 }

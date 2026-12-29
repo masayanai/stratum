@@ -82,22 +82,24 @@ pub(crate) fn record(
                 return Ok(false);
             };
             let out = payload.output.as_deref().unwrap_or(output_preview);
-            let captured = if native {
-                payload
-                    .raw
-                    .as_ref()
-                    .and_then(|r| r["agentId"].as_str())
-                    .or_else(|| AGENT_ID.captures(out).map(|c| c.get(1).unwrap().as_str()))
+            let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
+            let agent = agent.filter(|_| native);
+            let failed = s.harness == HarnessKind::ClaudeCode && native && *is_error;
+            let captured = if agent.is_some() || failed {
+                // The text of an error can mention any ID.
+                agent.map(str::to_owned)
             } else {
-                None
-            }
-            .or_else(|| SESSION_ID.captures(out).map(|c| c.get(1).unwrap().as_str()))
-            .map(str::to_owned)
-            .or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])));
+                AGENT_ID
+                    .captures(out)
+                    .filter(|_| native)
+                    .or_else(|| SESSION_ID.captures(out))
+                    .map(|c| c[1].to_owned())
+                    .or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
+            };
             // Claude reports the agent ID of every child it starts. An error
             // without one normally means the call was denied or invalid. Keep
             // the row: a fork can still prove otherwise, before or after this.
-            if s.harness == HarnessKind::ClaudeCode && native && *is_error && captured.is_none() {
+            if failed && captured.is_none() {
                 let changed = tx.execute(
                     "UPDATE invocations SET end_ms=coalesce(?,end_ms), uncounted=1
                     WHERE parent_id=? AND call_id=? AND uncounted=0 AND captured IS NULL",
@@ -105,21 +107,22 @@ pub(crate) fn record(
                 )?;
                 return Ok(changed > 0);
             }
-            // A printed ID may belong to any session. If it differs from the one
-            // the command named, it says nothing about continuing that session.
-            // A rollout's file name contains the ID of its session.
-            let name = captured.as_deref().and_then(|id| id.rsplit('/').next());
+            // Codex continues the session that the command named, whatever else it
+            // prints. Others may continue it under a new ID, which then has to
+            // belong to a session that this call started.
             tx.execute(
-                "UPDATE invocations SET end_ms=coalesce(?1,end_ms), captured=coalesce(?2,captured),
-                    continues=CASE WHEN continues=?5 AND instr(lower(?6),lower(captured))=0 THEN 0 ELSE continues END
+                "UPDATE invocations SET end_ms=coalesce(?1,end_ms), 
+                    captured=CASE WHEN continues=?5 AND target='codex' THEN captured
+                        ELSE coalesce(?2,captured) END,
+                    continues=CASE WHEN continues=?5 AND target<>'codex'
+                        AND lower(?2)<>lower(captured) THEN 0 ELSE continues END
                 WHERE parent_id=?3 AND call_id=?4",
                 params![
                     e.timestamp_ms,
                     captured,
                     s.id,
                     call_id,
-                    Continues::Named as i64,
-                    name
+                    Continues::Named as i64
                 ],
             )?;
         }
