@@ -669,14 +669,48 @@ fn only_its_own_prompt_ends_the_history_a_fork_copied() -> Result<()> {
         let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
         assert_eq!(summary.subagent_count, count);
     }
-    // A prompt can also be only an image.
+    // A prompt can also be only an image, in one read or in several.
     let image = serde_json::json!({"type":"image"});
     let image = own(claude_row(None, 3, "user", image));
     let spawn = own(claude_row(None, 4, "assistant", tool_use("own", "Agent")));
     let fork = data.lines().next().unwrap();
+    fs::write(&path, format!("{fork}\n{image}"))?;
+    store.sync_file(&adapter.0, &path, true)?;
     fs::write(&path, format!("{fork}\n{image}{spawn}"))?;
+    store.sync_file(&adapter, &path, false)?;
+    let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+    assert_eq!(summary.subagent_count, 1);
     store.sync_file(&adapter.0, &path, true)?;
     let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+    assert_eq!(summary.subagent_count, 1);
+    Ok(())
+}
+
+#[test]
+fn a_failed_call_that_reports_its_agent_id_keeps_its_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = ClaudeCode(dir.path().into());
+    let mut result = tool_result("call", true);
+    result["content"] = "Interrupted. agentId: worker".into();
+    let lead = claude_row(None, 1, "user", prompt())
+        + &claude_row(None, 2, "assistant", tool_use("call", "Agent"))
+        + &claude_row(None, 4, "user", result);
+    let mut store = Store::open(":memory:")?;
+    for (name, data) in [
+        ("lead", lead),
+        (
+            "agent-worker",
+            claude_row(Some("worker"), 3, "user", prompt()),
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.jsonl"));
+        fs::write(&path, data)?;
+        store.sync_file(&adapter, &path, false)?;
+    }
+    let edges = store.get_lineage_tree("claude:lead")?.edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].child_session_id, "claude:worker");
+    let summary = store.session_for_export("claude:lead")?.summary;
     assert_eq!(summary.subagent_count, 1);
     Ok(())
 }

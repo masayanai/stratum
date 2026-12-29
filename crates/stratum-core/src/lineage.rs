@@ -85,17 +85,18 @@ pub(crate) fn record(
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
             let failed = s.harness == HarnessKind::ClaudeCode && native && *is_error;
-            let captured = if agent.is_some() || failed {
-                // The text of an error can mention any ID.
-                agent.map(str::to_owned)
-            } else {
-                AGENT_ID
-                    .captures(out)
-                    .filter(|_| native)
-                    .or_else(|| SESSION_ID.captures(out))
-                    .map(|c| c[1].to_owned())
-                    .or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
-            };
+            let printed = || AGENT_ID.captures(out).filter(|_| native);
+            let captured = agent
+                .map(str::to_owned)
+                .or_else(|| printed().map(|c| c[1].to_owned()));
+            // The text of a failed call can mention any session.
+            let captured = captured.or_else(|| {
+                if failed {
+                    return None;
+                }
+                let id = SESSION_ID.captures(out).map(|c| c[1].to_owned());
+                id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
+            });
             // Claude reports the agent ID of every child it starts. An error
             // without one normally means the call was denied or invalid. Keep
             // the row: a fork can still prove otherwise, before or after this.
