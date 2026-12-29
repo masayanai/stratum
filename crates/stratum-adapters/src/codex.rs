@@ -76,6 +76,11 @@ impl HarnessAdapter for Codex {
                 }
                 "turn_context" | "response_item" | "event_msg" | "token_usage_record" => {
                     let Some(session) = slot else { return };
+                    // Copied rows may be older than the session they were copied to.
+                    let ts = match inherited {
+                        true => ts.max(Some(session.summary.started_at_ms)),
+                        false => ts,
+                    };
                     touch(&mut session.summary, ts);
                     match kind.as_str() {
                         "turn_context" => {
@@ -207,9 +212,16 @@ fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value, inherit
         }
         _ => return,
     };
-    if let EventKind::ToolCall { category, .. } = &mut event {
-        if inherited && *category == ToolCategory::Subagent {
+    if let EventKind::ToolCall {
+        category,
+        spawn_hint,
+        ..
+    } = &mut event
+    {
+        // The parent made this call, and its own log records what it started.
+        if inherited && matches!(category, ToolCategory::Subagent | ToolCategory::Shell) {
             *category = ToolCategory::Other;
+            *spawn_hint = None;
         }
     }
     if session.summary.status == SessionStatus::Unknown

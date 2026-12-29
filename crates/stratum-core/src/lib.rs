@@ -231,7 +231,10 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
     }
     // Return the index to v4 with a count from the old rules.
     store.db.execute_batch(
-        "DROP TABLE launchers;
+        "DROP TRIGGER forget_direct;
+         DROP TRIGGER forget_wrapped;
+         DROP TABLE launchers;
+         DROP INDEX by_task;
          DROP INDEX wrapped_calls;
          DROP INDEX pending_calls;
          ALTER TABLE invocations DROP COLUMN wrapped;

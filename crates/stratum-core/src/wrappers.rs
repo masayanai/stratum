@@ -18,6 +18,11 @@ fn name(harness: HarnessKind) -> Result<String> {
         .into())
 }
 
+/// A resumed session is not a new one, so its start says nothing about the call.
+fn starts_session(launch: &ShellLaunch) -> bool {
+    matches!(launch.continues, Continues::Nothing)
+}
+
 /// Remember what a script written in this session starts, but not its text.
 pub(crate) fn record_script(tx: &Connection, session: &str, path: &str, text: &str) -> Result<()> {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -28,6 +33,7 @@ pub(crate) fn record_script(tx: &Connection, session: &str, path: &str, text: &s
     let targets = found
         .launches
         .iter()
+        .filter(|launch| starts_session(launch))
         .map(|launch| Ok((Some(name(launch.hint.harness)?), None)))
         .collect::<Result<BTreeSet<_>>>()?;
     let runs = found
@@ -92,6 +98,7 @@ pub(crate) fn record_call(
     let targets = shell
         .launches
         .iter()
+        .filter(|launch| only.is_some() || starts_session(launch))
         .map(|launch| name(launch.hint.harness))
         .collect::<Result<BTreeSet<_>>>()?;
     for target in targets {
@@ -168,7 +175,7 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
          ORDER BY r.runs IS NOT NULL LIMIT 1",
     )?;
     let mut stmt = tx.prepare_cached(
-        "SELECT rowid,parent_id,event_index,start_ms,captured,cwd,model,projects FROM invocations
+        "SELECT rowid,parent_id,event_index,start_ms,captured,cwd,model,projects,continues FROM invocations
          WHERE wrapped=1 AND start_ms<=?1+?3 AND end_ms>=?1-?4 AND parent_id<>?2
          ORDER BY start_ms DESC,event_index DESC",
     )?;
@@ -186,6 +193,7 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
         else {
             continue;
         };
+        let resumes: bool = row.get(8)?;
         let here: Option<String> = row.get(5)?;
         let here = here.and_then(|dir| normalize_cwd(None, &dir));
         let projects: Vec<String> = row
@@ -196,7 +204,8 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
         let project = root
             .clone()
             .filter(|root| projects.contains(root))
-            .or_else(|| cwd.clone().filter(|_| cwd == here));
+            .or_else(|| cwd.clone().filter(|_| cwd == here))
+            .filter(|_| !resumes);
         calls.push(Call {
             row: row.get(0)?,
             parent,

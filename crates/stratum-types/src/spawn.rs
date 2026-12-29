@@ -139,14 +139,7 @@ impl ShellCommand {
                 ) {
                     args = &args[1..];
                 } else if RUNNERS.contains(&program(word)) {
-                    let next = args[1..].iter().position(|w| {
-                        let name = program(w);
-                        RUNNERS.contains(&name)
-                            || SHELLS.contains(&name)
-                            || HARNESSES.contains(&name)
-                            || is_script(w)
-                    });
-                    args = next.map_or(&[], |next| &args[next + 1..]);
+                    args = runner_command(&args[1..]);
                 } else if word.contains('=') && !word.starts_with('-') {
                     // `out=$(...)` runs its substitution.
                     if let Some(inner) = word
@@ -175,10 +168,9 @@ impl ShellCommand {
                 let Some(dir) = args.iter().rfind(|s| !s.starts_with('-')) else {
                     continue;
                 };
-                cwd = normalize_cwd(cwd.as_deref(), &home_variable(dir));
-                if segment.contains(dir.as_str()) {
-                    self.mention(cwd.as_deref());
-                }
+                cwd = normalize_cwd(cwd.as_deref(), &home_variable(dir))
+                    .filter(|_| segment.contains(dir.as_str()));
+                self.mention(cwd.as_deref());
                 continue;
             }
             if SHELLS.contains(&exe) {
@@ -231,12 +223,10 @@ impl ShellCommand {
         }
         let dir = option(args, &["-C", "--cd", "--cwd", "--dir"]);
         let cwd = match dir {
-            Some(dir) => normalize_cwd(cwd, dir),
+            Some(dir) => normalize_cwd(cwd, dir).filter(|_| segment.contains(dir)),
             None => cwd.map(str::to_owned),
         };
-        if dir.is_none_or(|dir| segment.contains(dir)) {
-            self.mention(cwd.as_deref());
-        }
+        self.mention(cwd.as_deref());
         let (native_id, continues) = requested_id(harness, args);
         self.launches.push(ShellLaunch {
             hint: SpawnHint {
@@ -281,6 +271,41 @@ const INERT: &[&str] = &[
     "podman", "head", "tail", "less", "jq", "cp", "mv", "rm", "mkdir", "touch", "chmod", "ln",
     "brew", "apt", "npm", "pnpm", "cargo", "pip", "uv",
 ];
+
+/// Options of `RUNNERS` that take a separate value.
+const RUNNER_VALUES: &[&str] = &[
+    "-k",
+    "-s",
+    "-n",
+    "-c",
+    "-u",
+    "-g",
+    "-C",
+    "--kill-after",
+    "--signal",
+    "--adjustment",
+    "--class",
+    "--classdata",
+    "--unset",
+    "--chdir",
+    "--user",
+    "--group",
+];
+
+/// The command that `env`, `timeout` and similar programs run.
+fn runner_command(args: &[String]) -> &[String] {
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        // The duration of `timeout`, or a detached number such as `nice -n 5`.
+        let number = arg.trim_end_matches(['s', 'm', 'h', 'd']);
+        let number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !arg.starts_with('-') && !number {
+            break;
+        }
+        at += 1 + usize::from(RUNNER_VALUES.contains(&arg.as_str()));
+    }
+    args.get(at..).unwrap_or_default()
+}
 
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
@@ -677,6 +702,7 @@ mod tests {
     fn finds_launches_passed_to_another_command() {
         for text in [
             "dispatch reviewer codex codex exec --sandbox read-only -",
+            "timeout -s KILL 5m dispatch reviewer codex exec -",
             "(unset -v TOKEN && dispatch reviewer codex codex exec \\\n --sandbox read-only - < \"$BRIEF\")",
             "python3 launcher.py --for x -- codex exec -",
         ] {
@@ -694,6 +720,8 @@ mod tests {
     fn text_about_launches_is_not_a_launch() {
         for text in [
             "echo codex exec",
+            "timeout 5 echo codex exec -",
+            "sudo -u me grep -r codex exec .",
             "grep -rn codex exec .",
             "git log --grep codex exec",
             "pkill -f codex exec",
@@ -739,13 +767,15 @@ mod tests {
         for text in [
             "bash /srv/a/b/run-\"to\"ken.sh",
             "cat > /srv/a/run-\"to\"ken.sh <<E\ncodex exec -\nE",
-            "cd /srv/a/\"to\"ken",
+            "cd /srv/a/\"to\"ken && dispatch codex exec -",
             "codex exec -C /srv/a/\"to\"ken -",
             "MODE=/srv/a/\"to\"ken true",
         ] {
             let found = read(text);
             let stored = format!("{:?}{:?}{:?}", found.scripts, found.written, found.projects);
             assert!(!stored.contains("token"), "{stored}");
+            let dirs = found.launches.iter().filter_map(|l| l.hint.cwd.as_deref());
+            assert!(!dirs.into_iter().any(|dir| dir.contains("token")), "{text}");
         }
         // Quotes around a whole name are common and harmless.
         assert_eq!(read("bash \"/srv/a/b/run.sh\"").scripts, ["run.sh"]);

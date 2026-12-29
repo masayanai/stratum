@@ -387,6 +387,10 @@ fn links_codex_subagents_by_task_name_and_ignores_copied_history() -> Result<()>
         json!({"parent_thread_id":"main","agent_path":format!("/root/{task}"),
             "subagent_history_start_ordinal":3})
     };
+    let copied_shell = json!({"ordinal":2,"type":"response_item",
+        "timestamp":"2026-01-01T00:00:10Z","payload":{"type":"function_call",
+        "name":"shell","call_id":"s","arguments":"{\"command\":\"codex exec -\"}"}});
+    let copied_shell = format!("{copied_shell}\n");
     let logs = [
         (
             "main",
@@ -404,12 +408,14 @@ fn links_codex_subagents_by_task_name_and_ignores_copied_history() -> Result<()>
             "one",
             meta("one", kid("check_ui"))
                 + &spawn(1, "a", "check_ui", 10)
-                + &spawn(2, "b", "ui", 10),
+                + &spawn(2, "b", "ui", 10)
+                + &copied_shell,
         ),
         (
             "two",
             meta("two", kid("ui"))
-                + &spawn(1, "a", "check_ui", 10)
+                // A copied row can keep the time of the parent's call.
+                + &spawn(1, "a", "check_ui", 1)
                 + &spawn(3, "own", "deeper", 11),
         ),
         ("three", meta("three", kid("retry"))),
@@ -448,6 +454,54 @@ fn links_codex_subagents_by_task_name_and_ignores_copied_history() -> Result<()>
             let summary = store.session_for_export(&format!("codex:{id}"))?.summary;
             assert_eq!(summary.subagent_count, count, "{id}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrapped_resume_does_not_claim_a_new_session() -> Result<()> {
+    let review = child("review", 2 * HOUR + 4000, "jobs/one/wt");
+    for resume in [
+        "resume --last",
+        "resume 00000000-0000-4000-8000-000000000001",
+    ] {
+        let mut lead = parent("lead");
+        let command = format!("cd ~/jobs/one && dispatch codex exec {resume} -");
+        call(&mut lead, 2 * HOUR, &command);
+        write(
+            &mut lead,
+            HOUR,
+            "/x/again.sh",
+            &format!("codex exec {resume} -\n"),
+        );
+        call(&mut lead, 2 * HOUR, "bash ~/jobs/one/again.sh");
+        assert_eq!(links(&[lead, review.clone()])?, [], "{resume}");
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_a_competing_call_restores_the_wrapped_link() -> Result<()> {
+    let at = 2 * HOUR;
+    let mut lead = parent("lead");
+    call(&mut lead, HOUR, LAUNCHER);
+    call(&mut lead, at, RUN);
+    let review = child("review", at + 4000, "jobs/one/wt");
+    for (command, during) in [
+        ("cd ~/jobs/one/wt && codex exec -", "claude:other"),
+        (RUN, ""),
+    ] {
+        let mut other = parent("other");
+        call(&mut other, at + 1000, command);
+        let mut store = Store::open(":memory:")?;
+        store.upsert_sessions(&[lead.clone(), other, review.clone()])?;
+        let parents = |store: &Store| -> Result<Vec<String>> {
+            let edges = store.get_lineage_tree("codex:review")?.edges;
+            Ok(edges.into_iter().map(|e| e.parent_session_id).collect())
+        };
+        assert_eq!(parents(&store)?.concat(), during);
+        store.upsert_sessions(&[parent("other")])?;
+        assert_eq!(parents(&store)?, ["claude:lead"], "{command}");
     }
     Ok(())
 }

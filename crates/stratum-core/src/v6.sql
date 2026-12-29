@@ -33,6 +33,18 @@ CREATE TRIGGER forget_script AFTER DELETE ON launchers WHEN old.name IS NOT NULL
         WHERE r.name IS NULL AND (r.runs=old.name OR r.runs IN (
             SELECT name FROM launchers WHERE runs=old.name AND name IS NOT NULL)));
 END;
+-- Removing a call can free its child, or leave another call as the only candidate.
+CREATE TRIGGER forget_direct AFTER DELETE ON invocations
+    WHEN old.wrapped=0 AND old.edge IS NOT NULL BEGIN
+    UPDATE invocations SET pending=1 WHERE wrapped=1
+        AND start_ms<=(SELECT started_at_ms FROM sessions WHERE id=old.edge ->> 'child_session_id')+5000
+        AND end_ms>=(SELECT started_at_ms FROM sessions WHERE id=old.edge ->> 'child_session_id')-30000;
+END;
+CREATE TRIGGER forget_wrapped AFTER DELETE ON invocations WHEN old.wrapped=1 BEGIN
+    UPDATE invocations SET pending=1
+        WHERE wrapped=1 AND start_ms<=old.end_ms+35000 AND end_ms>=old.start_ms-35000;
+END;
+CREATE INDEX by_task ON invocations(parent_id,task,event_index) WHERE task IS NOT NULL;
 -- Reread local logs once, as in v5, to find these launches.
 UPDATE sources SET modified_ns=-1, file_id=0 WHERE path IN (
     SELECT source_path FROM sessions WHERE source_kind='local'
