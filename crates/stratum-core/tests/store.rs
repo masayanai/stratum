@@ -701,7 +701,9 @@ fn a_resumed_session_may_be_older_whatever_else_the_command_prints() -> Result<(
         let mut store = Store::open(":memory:")?;
         let mut elsewhere = candidate(HarnessKind::Codex, "elsewhere", 1);
         elsewhere.summary.source_path = format!("/{id}/rollout-other.jsonl");
-        let mut parent = caller(&format!("codex exec resume {target} 'continue'"));
+        let mut parent = caller(&format!(
+            "cd ../repo && codex exec resume {target} 'continue'"
+        ));
         parent.events.push(printed(&output));
         store.upsert_sessions(&[
             parent,

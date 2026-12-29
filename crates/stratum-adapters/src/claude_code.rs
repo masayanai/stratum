@@ -146,6 +146,7 @@ impl HarnessAdapter for ClaudeCode {
                     == 1
             });
             for block in blocks {
+                inherits &= assistant || !is_prompt(block);
                 let mut event = match block["type"].as_str() {
                     Some("thinking") => EventKind::Reasoning {
                         content: content(&block["thinking"]),
@@ -183,14 +184,10 @@ impl HarnessAdapter for ClaudeCode {
                         }
                     }
                 };
-                match &mut event {
-                    EventKind::UserPrompt { .. } => inherits = false,
-                    EventKind::ToolCall { category, .. }
-                        if inherits && *category == ToolCategory::Subagent =>
-                    {
+                if let EventKind::ToolCall { category, .. } = &mut event {
+                    if inherits && *category == ToolCategory::Subagent {
                         *category = ToolCategory::Other;
                     }
-                    _ => {}
                 }
                 let spawn = matches!(
                     event,
@@ -207,6 +204,15 @@ impl HarnessAdapter for ClaudeCode {
                 }
             }
         })
+    }
+}
+
+/// Whether a block of a user message is input rather than a tool result.
+fn is_prompt(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("thinking" | "tool_use" | "tool_result") => false,
+        Some("image" | "document") => true,
+        _ => string(block).or_else(|| string(&block["text"])).is_some(),
     }
 }
 
@@ -243,18 +249,11 @@ fn awaits_prompt(path: &Path, offset: u64, transcript: Option<&str>) -> Result<b
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(std::slice::from_ref(body));
-        // The same blocks that become a `UserPrompt` event.
-        let prompt = |block: &Value| {
-            !matches!(
-                block["type"].as_str(),
-                Some("thinking" | "tool_use" | "tool_result")
-            ) && string(block).or_else(|| string(&block["text"])).is_some()
-        };
         // The reader also skips messages copied from another session.
         let foreign = transcript
             .zip(row["sessionId"].as_str())
             .is_some_and(|(own, id)| own != id);
-        if at < offset && row["type"] == "user" && !foreign && blocks.iter().any(prompt) {
+        if at < offset && row["type"] == "user" && !foreign && blocks.iter().any(is_prompt) {
             return Ok(false);
         }
         at += line.len() as u64;

@@ -638,7 +638,7 @@ fn two_forks_of_a_failed_call_are_ambiguous_in_any_order() -> Result<()> {
 }
 
 #[test]
-fn a_prompt_copied_from_another_session_does_not_end_a_forks_history() -> Result<()> {
+fn only_its_own_prompt_ends_the_history_a_fork_copied() -> Result<()> {
     let id = "00000000-0000-4000-8000-00000000000c";
     let dir = tempfile::tempdir()?;
     let adapter = Appending::new(dir.path());
@@ -669,5 +669,14 @@ fn a_prompt_copied_from_another_session_does_not_end_a_forks_history() -> Result
         let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
         assert_eq!(summary.subagent_count, count);
     }
+    // A prompt can also be only an image.
+    let image = serde_json::json!({"type":"image"});
+    let image = own(claude_row(None, 3, "user", image));
+    let spawn = own(claude_row(None, 4, "assistant", tool_use("own", "Agent")));
+    let fork = data.lines().next().unwrap();
+    fs::write(&path, format!("{fork}\n{image}{spawn}"))?;
+    store.sync_file(&adapter.0, &path, true)?;
+    let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+    assert_eq!(summary.subagent_count, 1);
     Ok(())
 }
