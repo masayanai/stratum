@@ -16,7 +16,7 @@ const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 
 fn varint(mut value: u64, out: &mut Vec<u8>) {
     while value > 0x7f {
-        out.push(value as u8 | 0x80);
+        out.push((value as u8) | 0x80);
         value >>= 7;
     }
     out.push(value as u8);
@@ -33,7 +33,7 @@ impl Record {
         self
     }
     fn bytes(mut self, field: u64, value: impl AsRef<[u8]>) -> Self {
-        varint(field << 3 | 2, &mut self.0);
+        varint((field << 3) | 2, &mut self.0);
         varint(value.as_ref().len() as u64, &mut self.0);
         self.0.extend(value.as_ref());
         self

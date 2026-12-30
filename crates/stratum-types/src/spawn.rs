@@ -247,7 +247,7 @@ impl ShellCommand {
                 cwd,
                 model: model.map(str::to_owned),
                 // CLIs accept UUIDs in any case and log them in lowercase.
-                native_id: native_id.map(|id| match is_uuid(&id) {
+                native_id: native_id.map(|id| match is_uuid(id) {
                     true => id.to_ascii_lowercase(),
                     false => id.to_owned(),
                 }),
