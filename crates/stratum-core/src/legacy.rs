@@ -42,18 +42,16 @@ fn pending(db: &Connection) -> Result<bool> {
 
 pub(super) fn require_clean(db: &Connection) -> Result<()> {
     supported_version(db)?;
-    // An index at this fork's old v6 has no queue yet, so its number says nothing.
-    let queued = db
-        .prepare("SELECT 1 FROM sqlite_schema WHERE name='hf_redactions'")?
-        .exists([])?;
-    let blocked = if queued {
-        pending(db)?
-    } else {
-        db.prepare("SELECT 1 FROM sessions WHERE harness='hf_dataset'")?
-            .exists([])?
-    };
+    // An index at this fork's old v5 or v6 lacks the queue and trigram search, so
+    // its number says nothing. An older build could also still write to it. The
+    // writer adds everything in one transaction.
     ensure!(
-        !blocked,
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hf_redactions'")?
+            .exists([])?,
+        "Open this index for writing once to upgrade it before reading"
+    );
+    ensure!(
+        !pending(db)?,
         "Legacy HF cleanup must finish before reading this index"
     );
     Ok(())

@@ -116,21 +116,28 @@ fn old_fork_indexes_get_the_hugging_face_cleanup_before_any_reader() -> Result<(
         let mut summary = SessionSummary::new(HarnessKind::HfDataset, "set:1:sk-hidden12345", "a");
         summary.source_kind = SourceKind::Imported;
         summary.dataset_name = Some("set".into());
+        drop(db);
+        // Without imports, there is nothing to clean, but search still differs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        assert!(Store::open_reader(&path).is_err());
+        let db = Connection::open(&path)?;
         db.execute(
             "INSERT INTO sessions(id,summary) VALUES(?,?)",
             params![summary.id, serde_json::to_string(&summary)?],
         )?;
         drop(db);
         // Reading first would show the credential in the old ID.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
         let error = Store::open_reader(&path)
             .err()
             .expect("read before cleanup");
-        assert!(error.to_string().contains("cleanup must finish"), "{error}");
+        assert!(
+            error.to_string().contains("upgrade it before reading"),
+            "{error}"
+        );
         let _writer = Store::open(&path)?;
         let list = Store::open_reader(&path)?.list_sessions(&SessionFilter::default())?;
         assert_eq!(list.total, 2);
