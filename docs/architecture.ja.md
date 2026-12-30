@@ -14,7 +14,7 @@ stratum/
 │   ├── stratum-types/      # 共有軌跡モデル、各種トレイト（IPC、分析、取り込み）、パス正規化、シェル起動検出
 │   ├── stratum-adapters/   # 6 ハーネスのアダプタ、Hugging Face データセット入出力、機密情報伏字化
 │   ├── stratum-analytics/  # 純 Rust 製の認知フェーズ分類、異常検出、MinHash/TF-IDF 類似度、PAM クラスタリング、要約生成
-│   └── stratum-core/       # SQLite WAL v5 ストア、FTS5 検索、有界並列同期、ライブ監視、系譜解決
+│   └── stratum-core/       # SQLite WAL v6 ストア、FTS5 検索、有界並列同期、ライブ監視、系譜解決
 ├── src-tauri/              # Tauri v2 デスクトップバイナリ（10 個の非同期 IPC コマンド、ウィンドウおよびイベント制御）
 ├── ui/                     # React 19、TypeScript、Vite、@tanstack/react-virtual によるフロントエンド
 └── fixtures/               # 決定的なテストフィクスチャおよび同梱の 10 件 SWE サンプル
@@ -27,10 +27,10 @@ stratum/
 | `stratum-types` | `serde`、`serde_json`、`anyhow`、`shell-words` | 通信用の共有型（`SessionSummary`、`TrajectoryEvent`、`LineageEdge`、`SessionFilter`、`SessionProfile`）、`HarnessAdapter` と `Analytics` トレイト、OS 横断のパス関数（`home_dir`、`project_key`、`normalize_cwd`）、非実行型の `SpawnHint::from_shell`。 |
 | `stratum-adapters` | `stratum-types`、`rusqlite`、`parquet`、`zstd`、`flate2`、`regex`、`time` | 6 種のローカルハーネスに対する自動検出と解析、Hugging Face データセットの入出力、`include_bytes!` によるサンプル同梱、索引化前およびエクスポート前の機密情報伏字化。 |
 | `stratum-analytics` | `stratum-types`（標準ライブラリのみ） | 7 段階の認知フェーズ分類、5 種類の行動異常検出、64 置換 MinHash と疎 TF-IDF コサイン類似度、メドイドクラスタリング、英語の要約文および音声読み上げ用テキストの生成。 |
-| `stratum-core` | `stratum-types`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`winapi-util`（Windows のみ） | スキーマ v5 への移行、FTS5 索引、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
+| `stratum-core` | `stratum-types`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`winapi-util`（Windows のみ） | スキーマ v6 への移行、FTS5 索引、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
 | `src-tauri`（`stratum`） | 上記 4 ライブラリクレート、`tauri` v2 | デスクトップアプリの起動処理、`AppState`（直列化した書き込み接続 `Arc<Mutex<Store>>` とリクエストごとの読み取り接続）、10 個の IPC ハンドラ、`stratum://session-updated` イベントの送出。 |
 
-## SQLite WAL スキーマ v5 とクエリエンジン
+## SQLite WAL スキーマ v6 とクエリエンジン
 
 `stratum-core` は同梱 SQLite を用いて単一ファイルへ索引を格納する。接続設定では以下の PRAGMA を有効にする。
 
@@ -47,7 +47,7 @@ stratum/
 
 ### テーブルとビューの構成
 
-スキーマ v5 を構成するテーブルとビューは次の通りである。
+スキーマ v6 を構成するテーブルとビューは次の通りである。
 
 | オブジェクト | 役割 |
 | --- | --- |
@@ -57,12 +57,13 @@ stratum/
 | `payloads` | 完全な `EventFullPayload`（`output`、`diff`、`arguments`、`raw`）を `events(pk) ON DELETE CASCADE` で保持し、`get_event_full_payload` 呼び出し時のみ読み込む。 |
 | `edges` | アダプタが明示的に出力した系譜エッジを `(owner, parent_id, child_id)` で保持する。子セッションが親セッションより先に検出された場合でもリンクを失わない。 |
 | `invocations` | サブエージェント呼び出しおよびヘッドレスシェル実行の候補（`parent_id`、`event_index`、`call_id`、`target`、`native`、`cwd`、`model`、`start_ms`、`end_ms`、`captured`、解決済み `edge`）を保持する。子セッション削除時は `AFTER DELETE` トリガが解決済みエッジを消去する。 |
+| `launchers` | シェルスクリプトが起動するハーネスまたは別のスクリプト（`name`、`target`、`runs`）と、シェル呼び出しが実行するスクリプト（`event_index`、`runs`）を保持する。前者はスクリプトを書き込んだ軌跡から得る。保存するのはマスク済みのファイル名のみで、スクリプト本文は保存しない。 |
 | `lineage`（ビュー） | `edges` と解決済み `invocations` を `UNION ALL` で統合する。 |
 | `search`（FTS5） | `unicode61` トークナイザを使う全文検索テーブル。正の `rowid` は `events.pk` に、負の `rowid`（`-sessions.pk`）はセッションメタデータ（`id`、`title`、`cwd`、`model`、`dataset_name`）に対応する。削除時はトリガで自動同期される。 |
 | `session_analytics` | 事前計算済みの `profile`（`SessionProfile`）と `insights`（`TrajectoryInsights`）を `sessions(pk)` ごとに保持する。未計算行を追跡する部分インデックス `pending_profiles`（`WHERE profile IS NULL`）を備える。 |
 | `database_cursors` | SQLite データベース形式の取得元（`opencode.db`）向けに、セッション単位の更新カーソル `(updated_ms, fingerprint)` を `sessions(pk)` ごとに保持する。 |
 
-### スキーマのインプレース移行（v0 から v5）
+### スキーマのインプレース移行（v0 から v6）
 
 `Store::open` は起動時に `IMMEDIATE` トランザクション内で古い索引を順次移行し、影響を受けないログの再解析を省く。
 
@@ -71,6 +72,7 @@ stratum/
 3. **v2 から v3**：Win32 逐語的パス接頭辞（`\\?\`、`\\?\UNC\`）を `cwd` で正規化し、`rollout_path` と `by_rollout` を追加する。
 4. **v3 から v4**：`rollout_path` の大文字小文字を区別しない `//?/unc/` 正規化を修正し、保留中の UNC キャプチャを再解決する。あわせて `database_cursors` を作成し、`opencode.db` の `sources.modified_ns` を `-1` に更新して次回同期でセッション単位カーソルを構築する。
 5. **v4 から v5**：`invocations.continues` と `invocations.uncounted` を追加する。起動とみなす条件が変わったため、次回同期ですべてのローカルログを一度だけ先頭から読み直す。ログファイルが既に存在しないセッションは以前の行を保持する。
+6. **v5 から v6**：`launchers` テーブルと、`invocations` の `wrapped`、`projects`、`task`、`pending` を追加し、すべてのローカルログをもう一度だけ読み直す。v5 を経由しない索引でも読み直しは一度で済む。
 
 ## 有界メモリの並列同期とライブ監視
 
@@ -111,7 +113,7 @@ stratum/
 Stratum はシェルコマンドを一切実行せず、コマンド文字列とツール出力の静的解析のみで 3 種類の親子関係（`native_subagent`、`cross_harness_headless`、`fork`）を解決する。
 
 1. **ネイティブおよび明示リンク**：各アダプタは `parent_session_id` と明示的な `LineageEdge` を抽出する（Codex の `thread_spawn` と `forked_from_id`、Claude Code のサブエージェントログ、OpenCode の `parent_id` と `fork_session_id`、Pi の `parentSession`、DSH の `childSessionId`）。
-2. **ヘッドレス CLI 起動の検出**（`stratum-types/src/spawn.rs`）：引用符の外側でのみシェル演算子を分割し、先頭の `env`、`command`、`exec`、環境変数代入を取り除く。`sh`、`bash`、`zsh` の `-c` ラッパーを展開し、`cd` および `-C`、`--cd`、`--cwd`、`--dir` オプションで作業ディレクトリを追跡する。Windows のパス区切りと `.exe` 拡張子も正規化したうえで、以下の呼び出しを検出する。
+2. **ヘッドレス CLI 起動の検出**（`stratum-types/src/spawn.rs`）：引用符の外側でのみシェル演算子を分割し、コメント、ヒアドキュメント、環境変数代入と、`env`、`timeout`、`nohup`、`nice` などの前置コマンドを取り除く。`sh`、`bash`、`zsh` の `-c` ラッパーを展開し、`cd` および `-C`、`--cd`、`--cwd`、`--dir` オプションで作業ディレクトリを追跡する。Windows のパス区切りと `.exe` 拡張子も正規化したうえで、以下の呼び出しを検出する。
    - `codex exec`
    - `claude -p` および `claude --print`
    - `opencode run`
@@ -119,10 +121,14 @@ Stratum はシェルコマンドを一切実行せず、コマンド文字列と
    - `dsh --profile headless`
 
    ヘルプやバージョンを表示するだけのコマンドは無視する。セッション指定のフラグは CLI ごとに解釈する。`-s` は `opencode run` ではセッション ID だが、`codex exec` ではサンドボックスの指定である。
+
+   **ラッパー経由の起動**も検出する。別のコマンドに引数として渡された起動（`dispatch reviewer codex exec ...`）と、軌跡がヒアドキュメントまたはファイル書き込みツールで作成したシェルスクリプトによる起動が対象である。スクリプトから別のスクリプトへの呼び出しは 1 段まで辿る。スクリプトファイル自体は開かない。
 3. **出力からの識別子抽出と双方向解決**（`stratum-core/src/lineage.rs`）：記録済み呼び出しのツール結果から `agent_id`、`session_id`、`thread_id`、`rollout-*.jsonl` パスを抽出する。すべてのコミットバッチで親子双方向の再解決を次の優先順で実行する。
    - **完全一致（一致度 `1.0`）**：抽出した識別子または正規化パスが、対象ハーネスのローカルセッションの `native_id`、`source_path`、`rollout_path` のいずれかに一致する。出力に表示されただけの識別子は、呼び出しの 5 秒より前に開始したセッションには結び付けない。セッションを再開するコマンド（`codex exec resume`、`claude --resume`）は対象外とする。
    - **Claude Code の `fork-context-ref`（一致度 `1.0`）**：親セッション ID と起動元 `Agent` または `Task` メッセージ UUID に一意に一致する子セッションを結ぶ。
    - **時間窓と作業ディレクトリによる推定（モデル一致時は `0.95`、それ以外は `0.75`）**：対象ハーネスのローカルルートセッション（`parent_id IS NULL`）のうち、正規化済み `cwd` が一致し、`started_at_ms` が `[start - 5s, end + 30s]` に収まる候補を選ぶ。最高スコアの候補が複数ある場合は曖昧として採用しない。
+   - **Codex のタスク名（一致度 `1.0`）**：子の `agent_path` の末尾が、子の開始前に親が最後に行った同名の `spawn_agent` 呼び出しの `task_name` に一致する。
+   - **ラッパー経由の起動（一致度 `0.6`）**（`stratum-core/src/wrappers.rs`）：より強いリンクを持たない子だけを対象とする。時間窓は同じだが、`cwd` の一致の代わりに、呼び出しの `cwd` またはコマンド内のパスとプロジェクトディレクトリ（ホームまたはマウント先の 2 階層下）を共有することを条件とする。複数のセッションが該当する場合は結び付けない。それ以外は直近の先行する呼び出しを採用する。1 回の呼び出しに結び付ける子は 1 つまでで、`subagent_count` は変えない。セッション ID が出力されていれば一致度は `1.0` になる。
 
 `get_lineage_tree` は再帰 CTE（`UNION` による循環排除付き）で連結成分を辿り、各 `(parent_id, child_id)` ペアに対して最も一致度の高いエッジを返す。
 

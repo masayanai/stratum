@@ -5,6 +5,7 @@ mod profiles;
 mod query;
 mod sync;
 mod watch;
+mod wrappers;
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -54,7 +55,7 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(
-            (0..=5).contains(&version),
+            (0..=6).contains(&version),
             "unsupported index version {version}"
         );
         if version < 1 {
@@ -72,6 +73,9 @@ impl Store {
         }
         if version < 5 {
             tx.execute_batch(include_str!("v5.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("v6.sql"))?;
         }
         if version < 4 {
             // Resolution needs the current schema, so it follows every migration.
@@ -155,7 +159,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
         let db = &store.db;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            5
+            6
         );
         assert_eq!(
             db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
@@ -197,7 +201,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
 }
 
 #[test]
-fn v5_rereads_grown_local_logs_from_the_start() -> Result<()> {
+fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
     use stratum_adapters::{claude_code::ClaudeCode, codex::Codex, pi::PiAdapter};
     use stratum_types::HarnessAdapter;
     let dir = tempfile::tempdir()?;
@@ -219,31 +223,46 @@ fn v5_rereads_grown_local_logs_from_the_start() -> Result<()> {
             include_str!("../../../fixtures/pi/pi-session.jsonl"),
         ),
     ];
-    let path = root.join("index.sqlite");
-    let mut store = Store::open(&path)?;
-    for (adapter, log, text) in &logs {
-        std::fs::write(log, text)?;
-        store.sync_file(*adapter, log, false)?;
-    }
-    // Return the index to v4 with a count from the old rules.
-    store.db.execute_batch(
-        "ALTER TABLE invocations DROP COLUMN continues;
+    let to_v5 = "DROP TRIGGER forget_child;
+         DROP TRIGGER forget_direct;
+         DROP TRIGGER forget_wrapped;
+         DROP TABLE launchers;
+         DROP INDEX by_task;
+         DROP INDEX wrapped_calls;
+         DROP INDEX pending_calls;
+         ALTER TABLE invocations DROP COLUMN wrapped;
+         ALTER TABLE invocations DROP COLUMN projects;
+         ALTER TABLE invocations DROP COLUMN task;
+         ALTER TABLE invocations DROP COLUMN pending;
+         PRAGMA user_version = 5;";
+    let to_v4 = "ALTER TABLE invocations DROP COLUMN continues;
          ALTER TABLE invocations DROP COLUMN uncounted;
-         UPDATE sessions SET summary=json_set(summary,'$.subagent_count',9);
-         PRAGMA user_version = 4;",
-    )?;
-    drop(store);
-    let mut store = Store::open(&path)?;
-    for (adapter, log, text) in &logs {
-        // A live log can also have grown while the app was closed.
-        std::fs::write(log, format!("{text}\n"))?;
-        store.sync_file(*adapter, log, false)?;
-        let count: u32 = store.db.query_row(
-            "SELECT subagent_count FROM sessions WHERE source_path=?",
-            [log.to_str()],
-            |r| r.get(0),
+         PRAGMA user_version = 4;";
+    for steps in [&[to_v5][..], &[to_v5, to_v4]] {
+        let path = root.join(format!("index-{}.sqlite", steps.len()));
+        let mut store = Store::open(&path)?;
+        for (adapter, log, text) in &logs {
+            std::fs::write(log, text)?;
+            store.sync_file(*adapter, log, false)?;
+        }
+        store.db.execute_batch(&steps.concat())?;
+        store.db.execute(
+            "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',9)",
+            [],
         )?;
-        assert!(count < 9, "{}", log.display());
+        drop(store);
+        let mut store = Store::open(&path)?;
+        for (adapter, log, text) in &logs {
+            // A live log can also have grown while the app was closed.
+            std::fs::write(log, format!("{text}\n"))?;
+            store.sync_file(*adapter, log, false)?;
+            let count: u32 = store.db.query_row(
+                "SELECT subagent_count FROM sessions WHERE source_path=?",
+                [log.to_str()],
+                |r| r.get(0),
+            )?;
+            assert!(count < 9, "{}", log.display());
+        }
     }
     Ok(())
 }
