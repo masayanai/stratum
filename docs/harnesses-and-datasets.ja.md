@@ -29,6 +29,7 @@ Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエ�
 | **mini-swe-agent** | `mini_swe_agent:` | `$XDG_DATA_HOME/mini-swe-agent/**/*.traj.json`<br>`~/.local/share/mini-swe-agent/**/*.traj.json`<br>`~/.mini-swe-agent/**/*.traj.json` | `%LOCALAPPDATA%\mini-swe-agent\**\*.traj.json`<br>`%APPDATA%\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.local\share\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.mini-swe-agent\**\*.traj.json` | スナップショット JSON |
 | **DeepSeek Harness** | `dsh:` | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | `%USERPROFILE%\.dsh\sessions\**\session.v3.jsonl.zstd` | スナップショット Zstd v3 JSONL |
 | **Grok Build** | `grok:` | `~/.grok/sessions/<project>/<session>/updates.jsonl` | `%USERPROFILE%\.grok\sessions\<project>\<session>\updates.jsonl` | 追記専用 JSONL |
+| **Grok Build 2** | `grok:` | `~/.grok/agent-host/sessions/<session>/session.sqlite` | `%USERPROFILE%\.grok\agent-host\sessions\<session>\session.sqlite` | セッションごとの SQLite データベース |
 
 初回スキャン（`discover_and_sync`）とライブ監視（`watch_roots`）は同一のディレクトリ集合を対象とする。
 
@@ -71,10 +72,13 @@ Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエ�
    - 委譲ツールまたはその出力に明示的な `childSessionId` がある場合に限り `SubagentSpawn` エッジを生成し、`claude -p` や `codex exec` といった他ハーネスのシェル実行を DSH の子セッションと誤認しない。
 
 7. **Grok Build（`crates/stratum-adapters/src/grok.rs`）**
-   - 開くファイルは `updates.jsonl`、`summary.json`、`subagents/<child>/meta.json` の 3 種類に限る。同じディレクトリにあるシステムプロンプト、プロンプト文脈、会話履歴、イベントログは開かず、`sessions/` の外にあるファイルも開かない。
+   - 開くファイルは `updates.jsonl`、`summary.json`、`subagents/<child>/meta.json` の 3 種類に限る。同じディレクトリにあるシステムプロンプト、プロンプト文脈、会話履歴、イベントログは開かず、後述のデータベースを除き、`sessions/` の外にあるファイルも開かない。
    - 保存するのは、ユーザー入力、思考、応答、ツール呼び出しとその最終結果、ターンの終了、圧縮の印だけである。フックの記録と未知の種類のレコードは破棄し、プロンプトの前に置かれた `<system-reminder>` ブロックも取り除く。
    - `summary.json` からは作業ディレクトリ、モデル、タイトル、セッションの種類、ブランチ、作成時刻だけを、`meta.json` からは親子のセッション ID だけを取り出す。
    - 16 MiB を超えるレコードは読み飛ばす。`~/.grok` より下のディレクトリにシンボリックリンクが含まれるパスは拒否する。
+   - Grok 2 は代わりに `agent-host/` へ書き込む（`grok/agent_host.rs`）。そこで開くのは `agent-host/sessions/<session>/session.sqlite` だけである。ソケット、ロック、設定、モデルのキャッシュ、デーモンのログ、書き起こし、端末出力、共有データベースなど、ほかのファイルは開かない。
+   - データベースは不変ファイルとして開き、ロックを取らず、`-wal` と `-shm` にも触れない。`-wal` に未反映の変更がある間はそのセッションを飛ばし、以前の内容を保つ。そのため、実行中のセッションは遅れて表示されることがある。
+   - 保存するのは、プロンプト、応答、思考、ツール呼び出しとその結果、ターンの終了、トークン使用量だけである。システムプロンプト、プロジェクトの指示、暗号化された思考、ファイルのチェックポイント、再生用イベントは破棄する。このデータベースに親セッションの記録はない。
 
 ## Hugging Face データセットのインポートとエクスポート
 

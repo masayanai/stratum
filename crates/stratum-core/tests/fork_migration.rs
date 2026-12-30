@@ -64,7 +64,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
 }
 
 #[test]
-fn every_layout_of_versions_4_to_11_reaches_the_same_schema() -> Result<()> {
+fn every_layout_of_versions_4_to_12_reaches_the_same_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(Store::open(&fresh)?);
@@ -73,7 +73,7 @@ fn every_layout_of_versions_4_to_11_reaches_the_same_schema() -> Result<()> {
     let version = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     };
-    assert_eq!(version(&fresh)?, 11);
+    assert_eq!(version(&fresh)?, 12);
 
     for (name, steps, number) in [
         ("v4", &[][..], 4),
@@ -93,7 +93,7 @@ fn every_layout_of_versions_4_to_11_reaches_the_same_schema() -> Result<()> {
         for _ in 0..2 {
             let store = Store::open(&path)?;
             let db = Connection::open(&path)?;
-            assert_eq!(version(&db)?, 11, "{name}");
+            assert_eq!(version(&db)?, 12, "{name}");
             assert_eq!(schema(&db)?, expected, "{name}");
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;
@@ -146,6 +146,38 @@ fn old_fork_indexes_get_the_hugging_face_cleanup_before_any_reader() -> Result<(
         let list = Store::open_reader(&path)?.list_sessions(&SessionFilter::default())?;
         assert_eq!(list.total, 2);
         assert!(!format!("{list:?}").contains("hidden"), "{list:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn version_12_rereads_only_the_logs_of_sessions_with_launches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v11.db");
+    drop(Store::open(&path)?);
+    let db = Connection::open(&path)?;
+    for name in ["launches", "plain"] {
+        let summary = SessionSummary::new(HarnessKind::ClaudeCode, name, format!("/logs/{name}"));
+        db.execute(
+            "INSERT INTO sessions(id,summary) VALUES(?,?)",
+            params![summary.id, serde_json::to_string(&summary)?],
+        )?;
+    }
+    db.execute_batch(
+        "INSERT INTO invocations(parent_id,event_index,call_id,target,native)
+            VALUES('claude:launches',0,'call','grok',0);
+         INSERT INTO sources VALUES('/logs/launches',7,1,8,1), ('/logs/plain',7,1,8,1);
+         DROP TABLE printed;
+         PRAGMA user_version = 11;",
+    )?;
+    // The second open must not reread anything again.
+    for expected in [[(-1, 0), (7, 8)], [(7, 8), (7, 8)]] {
+        drop(Store::open(&path)?);
+        let mut stmt = db.prepare("SELECT modified_ns,file_id FROM sources ORDER BY path")?;
+        let rows = stmt.query_map([], |r| r.try_into())?;
+        let stamps: Vec<(i64, i64)> = rows.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(stamps, expected);
+        db.execute_batch("UPDATE sources SET modified_ns=7,file_id=8;")?;
     }
     Ok(())
 }

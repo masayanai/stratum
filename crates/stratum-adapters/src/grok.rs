@@ -1,11 +1,15 @@
-//! Grok Build sessions, stored as `sessions/<encoded cwd>/<session ID>/`.
+//! Grok Build sessions, stored as `sessions/<encoded cwd>/<session ID>/`. Grok 2
+//! writes to `agent-host/` instead, which the module `agent_host` reads.
 //!
 //! A session directory also holds the system prompt, project instructions, hook
 //! output and encrypted reasoning. Only `updates.jsonl`, `summary.json` and
 //! `subagents/<child ID>/meta.json` are ever opened, and only the record types
 //! and fields named here are kept.
 use super::*;
+use anyhow::Context;
 use std::borrow::Cow;
+
+mod agent_host;
 
 pub struct Grok(pub PathBuf);
 
@@ -37,11 +41,20 @@ impl HarnessAdapter for Grok {
             }
         }
         paths.sort();
+        // Later files win if Grok 2 continued an older session under the same ID.
+        paths.extend(agent_host::discover(&self.0)?);
         Ok(paths)
     }
 
     fn parse(&self, path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<ParseBatch> {
         let below: Vec<_> = path.strip_prefix(&self.0)?.iter().collect();
+        if let [host, sessions, id, file] = below[..] {
+            if host == "agent-host" && sessions == "sessions" && file == agent_host::DATABASE {
+                ensure!(offset == 0, "Grok session databases restart at byte zero");
+                self.refuse_links(path)?;
+                return agent_host::read(path, id.to_str().unwrap_or_default());
+            }
+        }
         ensure!(
             matches!(below[..], [top, _, _, log] if top == "sessions" && log == "updates.jsonl"),
             "not a Grok session log"

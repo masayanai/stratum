@@ -18,6 +18,34 @@ static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"((?:[a-zA-Z]:)?[\\/][^\s"']*[\\/]rollout-[^\s"']+\.jsonl)"#).unwrap()
 });
 
+/// The only session that a result names with a label such as `session_id:`. A
+/// result with several IDs is a list of sessions, not the report of a child.
+fn printed_session(output: &str) -> Option<String> {
+    let mut ids = SESSION_ID
+        .captures_iter(output)
+        .map(|found| found[1].trim_end_matches(['.', ':']).to_owned())
+        .filter(|id| is_uuid(id));
+    let first = ids.next()?;
+    ids.all(|id| id == first).then_some(first)
+}
+
+/// Remember an ID that a call prints after an earlier one launched something.
+fn record_printed(tx: &Connection, s: &SessionSummary, index: u32, output: &str) -> Result<()> {
+    let launched = tx
+        .prepare_cached("SELECT 1 FROM invocations WHERE parent_id=? AND native=0")?
+        .exists([&s.id])?;
+    if !launched {
+        return Ok(());
+    }
+    if let Some(id) = printed_session(output).filter(|id| *id != s.native_id) {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO printed(session_id,native_id,event_index) VALUES(?,?,?)",
+        )?
+        .execute(params![s.id, id, index])?;
+    }
+    Ok(())
+}
+
 /// Returns true when a result shows that a counted spawn never started a child.
 pub(crate) fn record(
     tx: &Connection,
@@ -73,7 +101,10 @@ pub(crate) fn record(
             } else {
                 if let (ToolCategory::FileEdit, Some(path)) = (category, target_path) {
                     if is_script(path) {
-                        if let Some(text) = arguments()["content"].as_str() {
+                        let arguments = arguments();
+                        // Grok 2 calls it `contents`.
+                        let text = arguments["content"].as_str();
+                        if let Some(text) = text.or(arguments["contents"].as_str()) {
                             wrappers::record_script(tx, &s.id, path, text)?;
                         }
                     }
@@ -97,6 +128,8 @@ pub(crate) fn record(
             is_error,
             ..
         } if !call_id.is_empty() => {
+            let out = payload.output.as_deref().unwrap_or(output_preview);
+            record_printed(tx, s, e.index, out)?;
             let Some(native) = tx
                 .prepare_cached("SELECT native FROM invocations WHERE parent_id=? AND call_id=?")?
                 .query_row(params![s.id, call_id], |r| r.get::<_, bool>(0))
@@ -104,7 +137,6 @@ pub(crate) fn record(
             else {
                 return Ok(false);
             };
-            let out = payload.output.as_deref().unwrap_or(output_preview);
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
             let failed = native
@@ -159,6 +191,9 @@ pub(crate) fn record(
 
 // Clocks and log writers can disagree slightly about when a child started.
 pub(crate) const EARLY_MS: i64 = 5000;
+pub(crate) const LATE_MS: i64 = 30_000;
+/// The printed ID is certain, but which of the session's calls started it is not.
+pub(crate) const PRINTED_LATER: f32 = 0.95;
 
 struct Invocation {
     parent: String,
@@ -286,8 +321,56 @@ impl Invocation {
         if self.continues && self.target == "codex" {
             return Ok(None);
         }
-        let (Some(start), Some(end), Some(cwd)) = (self.start, self.end, self.cwd.as_deref())
-        else {
+        let (Some(start), Some(end)) = (self.start, self.end) else {
+            return Ok(None);
+        };
+        // A later call printed the ID of a session that started during this one.
+        // Of several launches, the last one before the child started counts. With
+        // a second session that launched and printed the same, neither does.
+        let later = tx
+            .prepare_cached(
+                "SELECT min(s.id),count(*) FROM printed p
+                 JOIN sessions s ON s.summary ->> 'native_id'=p.native_id
+                 WHERE p.session_id=?1 AND p.event_index>?2 AND s.harness=?3 AND s.id<>?1
+                 AND s.parent_id IS NULL AND s.source_kind='local'
+                 AND s.started_at_ms BETWEEN ?4-?6 AND ?5+?7
+                 AND NOT EXISTS (SELECT 1 FROM invocations later
+                     WHERE later.parent_id=?1 AND later.target=?3 AND later.event_index>?2
+                     AND later.native=0 AND later.wrapped=0 AND later.start_ms<=s.started_at_ms)
+                 AND (?4<=s.started_at_ms OR NOT EXISTS (SELECT 1 FROM invocations earlier
+                     WHERE earlier.parent_id=?1 AND earlier.target=?3 AND earlier.event_index<?2
+                     AND earlier.native=0 AND earlier.wrapped=0
+                     AND earlier.end_ms+?7>=s.started_at_ms))
+                 AND NOT EXISTS (SELECT 1 FROM printed q
+                     JOIN invocations other ON other.parent_id=q.session_id
+                     WHERE q.native_id=p.native_id AND q.session_id<>?1
+                     AND other.event_index<q.event_index AND other.target=?3
+                     AND other.native=0 AND other.wrapped=0
+                     AND other.start_ms<=s.started_at_ms+?6
+                     AND other.end_ms>=s.started_at_ms-?7)",
+            )?
+            .query_row(
+                params![
+                    self.parent,
+                    self.index,
+                    self.target,
+                    start,
+                    end,
+                    EARLY_MS,
+                    LATE_MS
+                ],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u32>(1)?)),
+            )?;
+        if let (Some(child), 1, false) = (later.0, later.1, self.continues) {
+            edge.child_session_id = child;
+            edge.confidence = PRINTED_LATER;
+            edge.evidence_reason = format!(
+                "Started during this {} command, and a later call printed its session ID",
+                self.target
+            );
+            return Ok(Some(edge));
+        }
+        let Some(cwd) = self.cwd.as_deref() else {
             return Ok(None);
         };
         let mut candidates = tx.prepare_cached(
@@ -299,7 +382,7 @@ impl Invocation {
             self.target,
             self.parent,
             start.saturating_sub(EARLY_MS),
-            end.saturating_add(30000)
+            end.saturating_add(LATE_MS)
         ])?;
         let mut ambiguous = false;
         let mut best = 0.;
@@ -380,6 +463,9 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.target=s.harness
                 AND i.captured IS NULL AND i.native=0
                 AND i.start_ms<=s.started_at_ms+5000 AND i.end_ms>=s.started_at_ms-30000
+            UNION ALL SELECT i.rowid FROM touched s JOIN printed p ON p.session_id=s.id
+                JOIN printed q ON q.native_id=p.native_id
+                JOIN invocations i ON i.parent_id=q.session_id AND i.native=0
          )")?;
     let calls = stmt
         .query_map([serde_json::to_string(ids)?], |r| {

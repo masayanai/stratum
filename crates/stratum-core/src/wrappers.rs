@@ -2,13 +2,12 @@
 //!
 //! The child often runs in a worktree that the call never names, so these links
 //! rest on time, a shared project directory and a single possible parent session.
-use crate::lineage::EARLY_MS;
+use crate::lineage::{EARLY_MS, LATE_MS, PRINTED_LATER};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use stratum_types::*;
 
-const LATE_MS: i64 = 30_000;
 const INFERRED: f32 = 0.6;
 
 fn name(harness: HarnessKind) -> Result<String> {
@@ -147,6 +146,8 @@ struct Call {
     /// The script that starts the child, unless the command names the harness.
     script: Option<String>,
     project: Option<String>,
+    /// A later call of the same session printed the child's ID.
+    later: bool,
 }
 
 struct Claim {
@@ -188,6 +189,9 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
          WHERE wrapped=1 AND start_ms<=?1+?3 AND end_ms>=?1-?4 AND parent_id<>?2
          ORDER BY start_ms DESC,event_index DESC",
     )?;
+    let mut printed = tx.prepare_cached(
+        "SELECT 1 FROM printed WHERE session_id=?1 AND native_id=?2 AND event_index>?3",
+    )?;
     let mut rows = stmt.query(params![child.started, child.id, EARLY_MS, LATE_MS])?;
     let mut calls = Vec::new();
     while let Some(row) = rows.next()? {
@@ -222,7 +226,9 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             .filter(|_| shared)
             .or_else(|| cwd.clone().filter(|_| cwd == here))
             .filter(|_| !resumes);
+        let later = !resumes && printed.exists(params![parent, child.native_id, index])?;
         calls.push(Call {
+            later,
             row: row.get(0)?,
             parent,
             index,
@@ -240,7 +246,13 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
     // A printed ID rules out every other child, even before that child arrives.
     calls.retain(|call| match exact {
         true => named(call),
-        false => call.captured.is_none() && call.project.is_some(),
+        false => call.captured.is_none(),
+    });
+    let later = !exact && calls.iter().any(|call| call.later);
+    calls.retain(|call| match (exact, later) {
+        (true, _) => true,
+        (_, true) => call.later,
+        _ => call.project.is_some(),
     });
     if calls.iter().any(|call| call.parent != calls[0].parent) {
         return Ok(None);
@@ -256,6 +268,11 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
     };
     let why = if exact {
         "and printed its session ID".into()
+    } else if later {
+        format!(
+            "at {:+} ms from call start, and a later call printed its session ID",
+            child.started.saturating_sub(call.start)
+        )
     } else {
         format!(
             "in {} at {:+} ms from call start, with no other possible parent session",
@@ -272,7 +289,11 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             child_session_id: child.id.clone(),
             relation: Relation::CrossHarnessHeadless,
             evidence_reason: format!("{how} {}, {why}", child.harness),
-            confidence: if exact { 1.0 } else { INFERRED },
+            confidence: match (exact, later) {
+                (true, _) => 1.0,
+                (_, true) => PRINTED_LATER,
+                _ => INFERRED,
+            },
         },
     }))
 }
@@ -317,6 +338,11 @@ pub(crate) fn resolve(tx: &Transaction<'_>, touched: &[String]) -> Result<()> {
             WHERE i.wrapped=1
          UNION SELECT i.rowid FROM json_each(?1) j CROSS JOIN sessions s ON s.id=j.value
             CROSS JOIN invocations i ON i.wrapped=1
+                AND i.start_ms<=s.started_at_ms+5000 AND i.end_ms>=s.started_at_ms-30000
+            WHERE s.parent_id IS NULL AND s.source_kind='local'
+         UNION SELECT i.rowid FROM json_each(?1) j CROSS JOIN printed p ON p.session_id=j.value
+            CROSS JOIN sessions s ON s.summary ->> 'native_id'=p.native_id
+            CROSS JOIN invocations i ON i.parent_id=p.session_id AND i.wrapped=1
                 AND i.start_ms<=s.started_at_ms+5000 AND i.end_ms>=s.started_at_ms-30000
             WHERE s.parent_id IS NULL AND s.source_kind='local'",
         &serde_json::to_string(touched)?,

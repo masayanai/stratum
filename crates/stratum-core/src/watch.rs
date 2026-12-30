@@ -71,6 +71,22 @@ fn attach_roots(
     attached
 }
 
+/// The session file that an event can have changed.
+fn changed_file(kind: &EventKind, mut path: PathBuf) -> Option<PathBuf> {
+    let log = path.extension().and_then(|ext| ext.to_str()?.strip_suffix("-wal"));
+    let database = log.map(str::to_owned);
+    match kind {
+        EventKind::Access(_) => return None,
+        // Grok databases are only read once the log next to them is gone.
+        EventKind::Remove(_) if database.as_deref() != Some("sqlite") => return None,
+        _ => {}
+    }
+    if let Some(extension) = database.filter(|ext| ext == "db" || ext == "sqlite") {
+        path.set_extension(extension);
+    }
+    Some(path)
+}
+
 /// Drop the watcher to disconnect the worker. Only adapter-approved files can
 /// reach the parser, including when a new session appears under a watched root.
 pub fn watch_sessions(
@@ -82,11 +98,8 @@ pub fn watch_sessions(
     let (send, recv) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
         if let Ok(event) = event {
-            if !matches!(event.kind, EventKind::Access(_) | EventKind::Remove(_)) {
-                for mut path in event.paths {
-                    if path.extension().is_some_and(|ext| ext == "db-wal") {
-                        path.set_extension("db");
-                    }
+            for path in event.paths {
+                if let Some(path) = changed_file(&event.kind, path) {
                     let _ = send.send(path);
                 }
             }
@@ -171,6 +184,26 @@ pub fn watch_sessions(
             }
         })?;
     Ok(watcher)
+}
+
+#[test]
+fn database_log_events_name_the_database() {
+    use notify::event::{AccessKind, ModifyKind, RemoveKind};
+    let change = EventKind::Modify(ModifyKind::Any);
+    let removal = EventKind::Remove(RemoveKind::File);
+    for (kind, path, expected) in [
+        (change, "a/opencode.db-wal", Some("a/opencode.db")),
+        (change, "a/session.sqlite-wal", Some("a/session.sqlite")),
+        (change, "a/session.sqlite-shm", Some("a/session.sqlite-shm")),
+        (change, "a/log.jsonl", Some("a/log.jsonl")),
+        (removal, "a/session.sqlite-wal", Some("a/session.sqlite")),
+        (removal, "a/session.sqlite", None),
+        (removal, "a/opencode.db-wal", None),
+        (EventKind::Access(AccessKind::Any), "a/session.sqlite-wal", None),
+    ] {
+        let found = changed_file(&kind, path.into());
+        assert_eq!(found, expected.map(PathBuf::from), "{kind:?} {path}");
+    }
 }
 
 #[test]
