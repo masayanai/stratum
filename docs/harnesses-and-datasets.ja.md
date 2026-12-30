@@ -41,6 +41,8 @@ Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエ�
    - `source.subagent.thread_spawn.parent_thread_id`、`forked_from_id`、`parent_thread_id` から `parent_session_id` を抽出する。
    - `encrypted_content` は削除し、`compaction` 項目は不透明データを索引化せず `SystemOrState` の区切りイベントとして記録する。
    - 終了コードは構造化フィールド `output.exit_code`、または出力先頭の `Process exited with code` および `Exit code:` 行から抽出する。
+   - 失敗したコマンドは `item_completed` レコードから読み取る。コマンド自体が呼び出しである場合は、その呼び出しの結果を失敗とする。`exec` ツールのスクリプトは複数のコマンドを起動できるため、失敗したコマンドごとに `exec_command` という名前の独立した `ToolResult` を記録する。
+   - `turn_aborted` レコードごとに、ラベル `turn-aborted` の `SystemOrState` イベントを記録する。ただし、親から複製された履歴は除く。
 
 2. **Claude Code（`crates/stratum-adapters/src/claude_code.rs`）**
    - 検出対象を 2 階層のプロジェクトログ（`<project>/*.jsonl`）と 4 階層のサブエージェントログ（`<project>/<session>/subagents/agent-*.jsonl`）に限定する。

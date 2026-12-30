@@ -64,7 +64,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
 }
 
 #[test]
-fn every_layout_of_versions_4_to_10_reaches_the_same_schema() -> Result<()> {
+fn every_layout_of_versions_4_to_11_reaches_the_same_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(Store::open(&fresh)?);
@@ -73,7 +73,7 @@ fn every_layout_of_versions_4_to_10_reaches_the_same_schema() -> Result<()> {
     let version = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     };
-    assert_eq!(version(&fresh)?, 10);
+    assert_eq!(version(&fresh)?, 11);
 
     for (name, steps, number) in [
         ("v4", &[][..], 4),
@@ -93,7 +93,7 @@ fn every_layout_of_versions_4_to_10_reaches_the_same_schema() -> Result<()> {
         for _ in 0..2 {
             let store = Store::open(&path)?;
             let db = Connection::open(&path)?;
-            assert_eq!(version(&db)?, 10, "{name}");
+            assert_eq!(version(&db)?, 11, "{name}");
             assert_eq!(schema(&db)?, expected, "{name}");
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;
@@ -151,7 +151,7 @@ fn old_fork_indexes_get_the_hugging_face_cleanup_before_any_reader() -> Result<(
 }
 
 #[test]
-fn version_10_rereads_only_the_claude_logs_and_only_once() -> Result<()> {
+fn versions_10_and_11_each_reread_one_kind_of_log_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("v9.db");
     drop(Store::open(&path)?);
@@ -171,14 +171,18 @@ fn version_10_rereads_only_the_claude_logs_and_only_once() -> Result<()> {
         let rows = stmt.query_map([], |r| r.try_into())?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
-    for (version, claude) in [(9, (-1, 0)), (10, (7, 8))] {
+    for (version, claude, codex) in [
+        (9, (-1, 0), (-1, 0)),
+        (10, (7, 8), (-1, 0)),
+        (11, (7, 8), (7, 8)),
+    ] {
         db.execute_batch(
             "INSERT OR REPLACE INTO sources VALUES
                 ('/logs/claude.jsonl',7,1,8,1), ('/logs/codex.jsonl',7,1,8,1);",
         )?;
         db.pragma_update(None, "user_version", version)?;
         drop(Store::open(&path)?);
-        assert_eq!(stamps()?, [claude, (7, 8)], "from v{version}");
+        assert_eq!(stamps()?, [claude, codex], "from v{version}");
     }
     Ok(())
 }
