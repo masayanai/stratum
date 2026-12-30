@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, HashSet};
 
 pub struct Codex(pub PathBuf);
 
@@ -34,6 +35,7 @@ impl HarnessAdapter for Codex {
         } else {
             0
         };
+        let mut commands = Commands::before(path, offset)?;
         read_log(path, offset, u64::MAX, previous, |slot, mut row| {
             let inherited = row["ordinal"].as_u64().is_some_and(|n| n < own);
             let Some(kind) = string(&row["type"]) else {
@@ -82,14 +84,33 @@ impl HarnessAdapter for Codex {
                         false => ts,
                     };
                     touch(&mut session.summary, ts);
+                    for failure in commands.note(&kind, p) {
+                        push(session, ts, failure);
+                    }
                     match kind.as_str() {
                         "turn_context" => {
                             if let Some(model) = string(&p["model"]) {
                                 session.summary.model = Some(redact::text(&model));
                             }
                         }
-                        "response_item" => response(session, ts, p, inherited),
-                        _ => state(&mut session.summary, p),
+                        "response_item" => response(session, ts, p, inherited, &mut commands),
+                        // Copied history can end with this record, although the turn
+                        // goes on in the parent.
+                        _ if inherited && p["type"] == "turn_aborted" => {}
+                        _ => {
+                            state(&mut session.summary, p);
+                            if p["type"] == "turn_aborted" {
+                                let reason = string(&p["reason"]);
+                                push(
+                                    session,
+                                    ts,
+                                    EventKind::SystemOrState {
+                                        label: "turn-aborted".into(),
+                                        detail: reason.unwrap_or_else(|| "interrupted".into()),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -112,7 +133,120 @@ fn history_start(path: &Path) -> Result<u64> {
         .unwrap_or_default())
 }
 
-// event_msg mirrors conversation items. Only consume its lifecycle and usage metadata.
+/// Tracks failed commands. The newer `exec` tool runs a script that can start several
+/// commands, and only their own records say how each one ended.
+#[derive(Default)]
+struct Commands {
+    /// Calls in the conversation that have no output yet, and those that have.
+    open: HashSet<String>,
+    answered: HashSet<String>,
+    /// Failed commands that are such an open call themselves. Its output follows.
+    failed: BTreeMap<String, EventKind>,
+}
+
+/// An open call gets no output after one of these.
+const TURN_ENDS: [&str; 4] = [
+    "turn_aborted",
+    "turn_failed",
+    "turn_completed",
+    "task_complete",
+];
+
+impl Commands {
+    /// The state that the log before `offset` leaves behind.
+    fn before(path: &Path, offset: u64) -> Result<Self> {
+        let mut commands = Self::default();
+        if offset == 0 {
+            return Ok(commands);
+        }
+        ensure!(
+            !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+            "unsafe session file"
+        );
+        let mut input = BufReader::new(File::open(path)?).take(offset);
+        let mut line = Vec::new();
+        while input.read_until(b'\n', &mut line)? > 0 {
+            // Skip long messages without decoding them.
+            let relevant = std::str::from_utf8(&line).is_ok_and(|line| {
+                line.contains("_call")
+                    || line.contains("CommandExecution")
+                    || TURN_ENDS.iter().any(|kind| line.contains(kind))
+            });
+            if relevant {
+                let row = serde_json::from_slice::<Value>(&line).unwrap_or_default();
+                if let Some(kind) = row["type"].as_str() {
+                    commands.note(kind, &row["payload"]);
+                    commands.close(kind, &row["payload"]);
+                }
+            }
+            line.clear();
+        }
+        Ok(commands)
+    }
+
+    /// Returns the failures that no output in the conversation will report.
+    fn note(&mut self, kind: &str, p: &Value) -> Vec<EventKind> {
+        let name = p["type"].as_str().unwrap_or_default();
+        if kind == "response_item" {
+            if matches!(name, "function_call" | "custom_tool_call") {
+                self.open.extend(string(&p["call_id"]));
+            }
+            return vec![];
+        }
+        if TURN_ENDS.contains(&name) {
+            return std::mem::take(&mut self.failed).into_values().collect();
+        }
+        let item = &p["item"];
+        if name != "item_completed"
+            || item["type"] != "CommandExecution"
+            || item["status"] != "failed"
+        {
+            return vec![];
+        }
+        let id = item["id"].as_str().unwrap_or_default();
+        // A second result with the ID of the call could change what it is linked to.
+        let suffix = if self.answered.contains(id) {
+            ":end"
+        } else {
+            ""
+        };
+        let event = util::tool_result(
+            format!("{id}{suffix}"),
+            "exec_command".into(),
+            item["aggregated_output"].as_str().unwrap_or_default(),
+            true,
+            exit_code(item),
+            None,
+        );
+        if self.open.contains(id) {
+            self.failed.insert(id.into(), event);
+            return vec![];
+        }
+        vec![event]
+    }
+
+    /// If this record is the output of a call, returns the failure of that call.
+    fn close(&mut self, kind: &str, p: &Value) -> Option<EventKind> {
+        let output = matches!(
+            p["type"].as_str(),
+            Some("function_call_output" | "custom_tool_call_output")
+        );
+        let id = p["call_id"].as_str()?;
+        if kind != "response_item" || !output {
+            return None;
+        }
+        self.open.remove(id);
+        self.answered.insert(id.into());
+        self.failed.remove(id)
+    }
+}
+
+fn exit_code(v: &Value) -> Option<i32> {
+    v["exit_code"].as_i64().and_then(|n| n.try_into().ok())
+}
+
+// event_msg mirrors conversation items. Apart from failed commands and aborted turns,
+// only consume its lifecycle and usage metadata.
 fn state(s: &mut SessionSummary, p: &Value) {
     match p["type"].as_str() {
         Some("task_started" | "turn_started") => s.status = SessionStatus::Running,
@@ -134,7 +268,13 @@ fn state(s: &mut SessionSummary, p: &Value) {
     }
 }
 
-fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value, inherited: bool) {
+fn response(
+    session: &mut ParsedSession,
+    ts: Option<i64>,
+    p: &mut Value,
+    inherited: bool,
+    commands: &mut Commands,
+) {
     // Some rollout files contain just a compaction. Never index its opaque blob.
     if p["type"] == "compaction" {
         push(
@@ -147,6 +287,7 @@ fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value, inherit
         );
         return;
     }
+    let failure = commands.close("response_item", p);
     if let Some(item) = p.as_object_mut() {
         item.remove("encrypted_content");
     }
@@ -196,19 +337,22 @@ fn response(session: &mut ParsedSession, ts: Option<i64>, p: &mut Value, inherit
         Some("custom_tool_call") => tool_call(&p["call_id"], &p["name"], &p["input"]),
         Some("function_call_output" | "custom_tool_call_output") => {
             let output = content(&p["output"]);
-            let code = p["output"]["exit_code"]
-                .as_i64()
-                .and_then(|n| n.try_into().ok())
-                .or_else(|| {
-                    output.lines().take(6).find_map(|line| {
-                        line.strip_prefix("Process exited with code ")
-                            .or_else(|| line.strip_prefix("Exit code: "))?
-                            .trim()
-                            .parse()
-                            .ok()
-                    })
-                });
-            result(session, &p["call_id"], output, p["is_error"] == true, code)
+            let failed = failure.is_some();
+            let known = match failure {
+                Some(EventKind::ToolResult { exit_code, .. }) => exit_code,
+                _ => None,
+            };
+            let code = exit_code(&p["output"]).or(known).or_else(|| {
+                output.lines().take(6).find_map(|line| {
+                    line.strip_prefix("Process exited with code ")
+                        .or_else(|| line.strip_prefix("Exit code: "))?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+            });
+            let error = p["is_error"] == true || failed;
+            result(session, &p["call_id"], output, error, code)
         }
         _ => return,
     };
@@ -279,5 +423,145 @@ fn compaction_only_rollout_has_a_visible_marker_without_opaque_data() -> Result<
         matches!(&session.events[0].kind, EventKind::SystemOrState { label, .. } if label == "compaction")
     );
     assert!(!format!("{session:?}").contains("hidden"));
+    Ok(())
+}
+
+#[test]
+fn failed_commands_count_once_even_across_appends() -> Result<()> {
+    let row = |kind: &str, payload: Value| {
+        serde_json::json!({"type": kind, "payload": payload}).to_string() + "\n"
+    };
+    let item = |id: &str, status: &str, code: Value| {
+        row(
+            "event_msg",
+            serde_json::json!({"type": "item_completed", "item": {
+                "type": "CommandExecution", "id": id, "status": status, "exit_code": code,
+                "command": ["bash", "-lc", "hidden"], "aggregated_output": "token=hidden"}}),
+        )
+    };
+    let call = |id: &str, name: &str| {
+        row(
+            "response_item",
+            serde_json::json!({"type": "function_call", "call_id": id, "name": name, "arguments": "{}"}),
+        )
+    };
+    let output = |id: &str, text: &str| {
+        row(
+            "response_item",
+            serde_json::json!({"type": "function_call_output", "call_id": id, "output": text}),
+        )
+    };
+    let log = [
+        row("session_meta", serde_json::json!({"id": "s"})),
+        // One script that runs three commands. Its own output has no exit code.
+        call("script", "exec"),
+        item("a", "failed", 2.into()),
+        item("b", "completed", 0.into()),
+        item("c", "failed", Value::Null),
+        output("script", "Script completed"),
+        // The command is the call itself, with and without an exit code in its output.
+        call("d", "exec_command"),
+        item("d", "failed", 1.into()),
+        output("d", "no match"),
+        call("e", "exec_command"),
+        item("e", "failed", 127.into()),
+        output("e", "Process exited with code 127\n"),
+        call("f", "exec_command"),
+        item("f", "completed", 0.into()),
+        output("f", "Process exited with code 0\n"),
+        // Finished after the script that started it, and after its own first output.
+        item("g", "failed", 1.into()),
+        item("f", "failed", 9.into()),
+        // The turn ends before the output.
+        call("h", "exec_command"),
+        item("h", "failed", 3.into()),
+        row("event_msg", serde_json::json!({"type": "turn_aborted"})),
+        row("event_msg", serde_json::json!({"type": "task_started"})),
+    ];
+    let expected = [
+        ("a", "exec_command", true, Some(2)),
+        ("c", "exec_command", true, None),
+        ("script", "exec", false, None),
+        ("d", "exec_command", true, Some(1)),
+        ("e", "exec_command", true, Some(127)),
+        ("f", "exec_command", false, Some(0)),
+        ("g", "exec_command", true, Some(1)),
+        ("f:end", "exec_command", true, Some(9)),
+        ("h", "exec_command", true, Some(3)),
+    ];
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollout-failed.jsonl");
+    let adapter = Codex(dir.path().into());
+    for split in 1..=log.len() {
+        fs::write(&path, log[..split].concat())?;
+        let first = adapter.parse(&path, 0, &[])?;
+        fs::write(&path, log.concat())?;
+        let previous = [first.sessions[0].summary.clone()];
+        let next = adapter.parse(&path, first.next_offset, &previous)?;
+        assert_eq!(next.sessions[0].summary.error_count, 7, "{split}");
+        assert_eq!(next.sessions[0].summary.tool_call_count, 5, "{split}");
+        let events = [&first.sessions[0].events[..], &next.sessions[0].events].concat();
+        assert!(!format!("{events:?}").contains("hidden"));
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ToolResult {
+                    call_id,
+                    tool_name,
+                    is_error,
+                    exit_code,
+                    ..
+                } => Some((call_id.as_str(), tool_name.as_str(), *is_error, *exit_code)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), expected.len(), "{split}");
+        for (found, expected) in results.iter().zip(expected) {
+            // The index restores the name of a call from an earlier append.
+            let name = if found.1 == "tool" {
+                expected.1
+            } else {
+                found.1
+            };
+            assert_eq!((found.0, name, found.2, found.3), expected, "{split}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn aborted_turns_stay_visible_but_copied_ones_do_not_count() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollout-aborted.jsonl");
+    let log = |start: u64, rest: &str| {
+        format!(
+            concat!(
+                r#"{{"ordinal":0,"type":"session_meta","payload":{{"id":"s","forked_from_id":"p","subagent_history_start_ordinal":{}}}}}"#,
+                "\n",
+                r#"{{"ordinal":1,"type":"event_msg","payload":{{"type":"task_started"}}}}"#,
+                "\n",
+                r#"{{"ordinal":2,"type":"event_msg","payload":{{"type":"turn_aborted","reason":"interrupted"}}}}"#,
+                "\n{}"
+            ),
+            start, rest
+        )
+    };
+    let next = "{\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n";
+    for (start, rest, status, aborted) in [
+        (0, "", SessionStatus::Interrupted, 1),
+        (0, next, SessionStatus::Completed, 1),
+        (3, "", SessionStatus::Running, 0),
+        (3, next, SessionStatus::Completed, 0),
+    ] {
+        fs::write(&path, log(start, rest))?;
+        let batch = Codex(dir.path().into()).parse(&path, 0, &[])?;
+        let session = &batch.sessions[0];
+        assert_eq!(session.summary.status, status, "{start} {rest}");
+        let found = session.events.iter().filter(|e| {
+            matches!(&e.kind, EventKind::SystemOrState { label, detail }
+                if label == "turn-aborted" && detail == "interrupted")
+        });
+        assert_eq!(found.count(), aborted, "{start} {rest}");
+    }
     Ok(())
 }

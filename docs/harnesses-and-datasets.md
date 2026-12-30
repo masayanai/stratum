@@ -37,6 +37,8 @@ Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`
    - Extracts `parent_session_id` from `source.subagent.thread_spawn.parent_thread_id`, `forked_from_id`, or `parent_thread_id`.
    - Removes `encrypted_content` and emits a compact `SystemOrState` marker for `compaction` items without indexing opaque blobs.
    - Extracts shell exit codes from structured `output.exit_code` or leading `Process exited with code` / `Exit code:` lines.
+   - Reads failed commands from `item_completed` records. A command that is itself a call marks the result of that call as failed. A script run by the `exec` tool can start several commands, so each failed one becomes a `ToolResult` of its own, named `exec_command`.
+   - Emits a `SystemOrState` event with label `turn-aborted` for each `turn_aborted` record, except in history copied from a parent.
 
 2. **Claude Code (`crates/stratum-adapters/src/claude_code.rs`)**
    - Restricts discovery strictly to two-level project transcripts (`<project>/*.jsonl`) and four-level subagent transcripts (`<project>/<session>/subagents/agent-*.jsonl`).
