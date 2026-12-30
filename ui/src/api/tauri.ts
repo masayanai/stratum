@@ -28,9 +28,12 @@ export const tauriApi: StratumApi = {
   getLineageTree: (sessionId) => invoke("get_lineage_tree", { sessionId }),
   searchGlobal: (query, filter, limit) => invoke("search_global", { query, filter, limit }),
   importDataset: (paths, datasetName) => invoke("import_dataset", { paths, datasetName }),
-  exportDataset: (sessionIds, outputPath, redactSecrets) =>
-    invoke("export_dataset", { sessionIds, outputPath, redactSecrets }),
+  exportDataset: (sessionIds, outputPath, redactSecrets, force) =>
+    invoke("export_dataset", { sessionIds, outputPath, redactSecrets, force }),
   getCohortAnalytics: (filter) => invoke("get_cohort_analytics", { filter }),
+  getCliStatus: () => invoke("get_cli_status"),
+  setCliEnabled: (enabled) => invoke("set_cli_enabled", { enabled }),
+  rotateCliToken: () => invoke("rotate_cli_token"),
   onSessionUpdated: (handler) =>
     subscribe<{ session_id: string }>("stratum://session-updated", (p) => handler(p.session_id)),
   onFilesDropped: (handler) => subscribe<{ paths: string[] }>("tauri://drag-drop", (p) => handler(p.paths)),

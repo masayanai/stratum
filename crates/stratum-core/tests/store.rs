@@ -555,6 +555,194 @@ fn exact_output_overrides_guess_even_beyond_preview_and_in_reverse_order() -> Re
 }
 
 #[test]
+fn hf_separate_imports_preserve_ownership_and_redaction_after_reopen() -> Result<()> {
+    use serde_json::json;
+    use stratum_adapters::{export_dataset, import_dataset};
+    use stratum_analytics::Engine;
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("store.db");
+    let path = dir.path().join("data.jsonl");
+    let paths = [path.display().to_string()];
+    let mut store = Store::open(&db)?;
+    let secret = "sk-privatetestexample";
+    let mut ingest = |dataset: &str, source: &str, text: &str| -> Result<String> {
+        let row = json!({"id":source,"model":secret,"repo":secret,"started_at_ms":i64::MIN,
+            "messages":[{"role":"user","content":format!("{text} {secret}")},
+                {"role":"assistant","tool_calls":[{"name":"bash","arguments":
+                    json!({"secret_access_key":"privatetestexample","command":format!("echo {secret}")}).to_string()}]},
+                {"role":"tool","content":secret,"timestamp":i64::MAX}]});
+        fs::write(&path, format!("{row}\n{row}\n"))?;
+        let (report, sessions) = import_dataset(&paths, Some(dataset))?;
+        assert!(report.errors.is_empty());
+        assert_eq!(report.imported, 2);
+        assert!(sessions[1].summary.id.ends_with(".duplicate-2"));
+        assert_ne!(sessions[0].summary.id, sessions[1].summary.id);
+        store.upsert_sessions(&sessions)?;
+        Ok(sessions[0].summary.id.clone())
+    };
+    let first = ingest("test:v1", "result", "firstcontent")?;
+    let second = ingest("test", "v1:result", "secondcontent")?;
+    assert_ne!(first, second);
+    assert_ne!(ingest("test%3Av1", "result", "literalpercent")?, first);
+    let literal_suffix = ingest("test", "v1:result:duplicate-2", "literalsuffix")?;
+    assert!(!literal_suffix.ends_with(".duplicate-2"));
+    assert_eq!(ingest("test", "v1:result", "newcontent")?, second);
+    drop(store);
+    let reader = Store::open_reader(&db)?;
+    let filter = SessionFilter::default();
+    let listed = reader.list_sessions(&filter)?;
+    assert_eq!(listed.total, 8);
+    for (term, expected) in [
+        ("firstcontent", 2),
+        ("secondcontent", 0),
+        ("newcontent", 2),
+        ("privatetestexample", 0),
+    ] {
+        assert_eq!(reader.search_global(term, &filter, None)?.len(), expected);
+        assert_eq!(
+            reader
+                .list_sessions(&SessionFilter {
+                    query: Some(term.into()),
+                    ..Default::default()
+                })?
+                .total,
+            expected as u64
+        );
+    }
+    let detail = reader.get_session_detail(&first, &Engine)?;
+    assert_eq!(detail.summary.started_at_ms, 0);
+    assert_eq!(detail.summary.ended_at_ms, None);
+    assert!(detail.events.iter().all(|e| e.timestamp_ms.is_none()));
+    let reads = serde_json::to_string(&(
+        listed,
+        detail,
+        reader.get_session_events(&first, 10, 0)?,
+        reader.get_rollout_analysis(&first)?,
+        reader.cohort(&filter, &Engine)?,
+        reader.get_event_full_payload(&first, 1)?,
+        reader.get_event_full_payload(&first, 2)?,
+    ))?;
+    assert!(!reads.contains("privatetestexample"));
+    let output = dir.path().join("redacted.jsonl");
+    export_dataset(&[reader.session_for_export(&first)?], &output, true)?;
+    assert!(!fs::read_to_string(&output)?.contains("privatetestexample"));
+    let (_, again) = import_dataset(&[output.display().to_string()], Some("test:v1"))?;
+    assert_eq!(again[0].summary.id, first);
+    Ok(())
+}
+
+#[test]
+fn hf_qualified_attempts_and_sensitive_owners_survive_separate_upserts() -> Result<()> {
+    use serde_json::json;
+    use stratum_adapters::{export_dataset, import_dataset};
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("index.db");
+    let input = dir.path().join("one.jsonl");
+    let secret_a = "sk-identityprivate11111";
+    let secret_b = "sk-identityprivate22222";
+    let cases = [
+        (
+            "bench",
+            json!({"instance_id":"issue","session_id":"attempt"}),
+        ),
+        (
+            "bench",
+            json!({"instance_id":"issue","session_id":"hf:attempt"}),
+        ),
+        (
+            "bench",
+            json!({"instance_id":"issue","session_id":"hf:issue"}),
+        ),
+        ("bench", json!({"instance_id":"issue"})),
+        ("bench", json!({"instance_id":"a","session_id":"b"})),
+        (
+            "bench",
+            json!({"instance_id":"bench:a:b","session_id":"hf:bench:a:b",
+            "harness":"hf_dataset","dataset_name":"bench"}),
+        ),
+        ("bench", json!({"session_id":"hf:bench:a:b"})),
+        (
+            "bench",
+            json!({"instance_id":"bench:a:b","session_id":"hf:bench:a:b"}),
+        ),
+        ("test:v1", json!({"instance_id":"a","session_id":"b"})),
+        (
+            "test:v1",
+            json!({"instance_id":"test:v1:a:b","session_id":"hf:test:v1:a:b",
+            "harness":"hf_dataset","dataset_name":"test:v1"}),
+        ),
+        ("test%3Av1", json!({"instance_id":"a","session_id":"b"})),
+        ("test", json!({"id":"v1:a:b"})),
+        (secret_a, json!({"id":"same"})),
+        (secret_b, json!({"id":"same"})),
+        ("[REDACTED]", json!({"id":"same"})),
+        ("bench", json!({"id":secret_a})),
+        ("bench", json!({"id":secret_b})),
+        ("bench", json!({"id":"[REDACTED]"})),
+        ("bench", json!({"instance_id":"a","session_id":secret_a})),
+        ("bench", json!({"instance_id":"a","session_id":secret_b})),
+        ("bench", json!({"instance_id":secret_a,"session_id":"a"})),
+        ("bench", json!({"instance_id":secret_b,"session_id":"a"})),
+        ("bench", json!({"instance_id":"a:b","session_id":"c"})),
+        ("bench", json!({"instance_id":"a","session_id":"b:c"})),
+    ];
+    let mut ids = Vec::new();
+    for pass in 0..2 {
+        for (index, (dataset, fields)) in cases.iter().enumerate() {
+            let mut row = fields.clone();
+            row["messages"] =
+                json!([{"role":"user","content":format!("case-{index}-pass-{pass}")}]);
+            fs::write(&input, row.to_string())?;
+            let (report, sessions) = import_dataset(&[input.display().to_string()], Some(dataset))?;
+            assert_eq!(report.imported, 1, "{:?}", report.errors);
+            let session = &sessions[0];
+            let id = &session.summary.id;
+            assert!(!id.contains("[REDACTED]"));
+            if pass == 0 {
+                assert!(
+                    !ids.contains(id),
+                    "case {index} would replace another owner"
+                );
+                ids.push(id.clone());
+            } else {
+                assert_eq!(id, &ids[index]);
+            }
+            if index == 1 {
+                assert_eq!(session.summary.title, "issue:hf:attempt");
+            }
+            if *dataset == secret_a || *dataset == secret_b {
+                assert_eq!(report.dataset_name, "[REDACTED]");
+            }
+            Store::open(&db)?.upsert_sessions(&sessions)?;
+        }
+        let reader = Store::open_reader(&db)?;
+        let listed = reader.list_sessions(&SessionFilter::default())?;
+        assert_eq!(listed.total, cases.len() as u64);
+        let stored = serde_json::to_string(&listed)?;
+        assert!(!stored.contains(secret_a) && !stored.contains(secret_b));
+        for (index, id) in ids.iter().enumerate() {
+            let session = reader.session_for_export(id)?;
+            assert!(
+                matches!(&session.events[0].kind, EventKind::UserPrompt {content}
+                if content == &format!("case-{index}-pass-{pass}"))
+            );
+            assert_eq!(&session.payloads[0].session_id, id);
+            if pass == 1 {
+                let output = dir.path().join(format!("roundtrip-{index}.jsonl"));
+                export_dataset(&[session], &output, true)?;
+                let data = fs::read_to_string(&output)?;
+                assert!(!data.contains(secret_a) && !data.contains(secret_b));
+                let (_, again) =
+                    import_dataset(&[output.display().to_string()], Some(cases[index].0))?;
+                assert_eq!(&again[0].summary.id, id);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Result<()> {
     use serde_json::json;
     use stratum_adapters::{export_dataset, import_dataset};
@@ -582,15 +770,20 @@ fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Re
     normalized.summary.harness = HarnessKind::Codex;
     normalized.payloads.clear();
     store.upsert_sessions(&[normalized])?;
-    for id in [&imported[0].summary.id[..], "codex:normalized"] {
+    for (case, id) in [&imported[0].summary.id[..], "codex:normalized"]
+        .into_iter()
+        .enumerate()
+    {
         let session = store.session_for_export(id)?;
         assert!(
             matches!(&session.events[1].kind, EventKind::UserPrompt {content} if content.ends_with('…') && content.len() <= PREVIEW_BYTES)
         );
         for redact in [false, true] {
-            let output = dir.path().join("export.jsonl");
+            let output = dir.path().join(format!("export-{case}-{redact}.jsonl"));
             export_dataset(std::slice::from_ref(&session), &output, redact)?;
             let encoded = fs::read_to_string(&output)?;
+            assert!(export_dataset(std::slice::from_ref(&session), &output, !redact).is_err());
+            assert_eq!(fs::read_to_string(&output)?, encoded);
             let row: serde_json::Value = serde_json::from_str(&encoded)?;
             for (index, field, role) in [
                 (0, "content", "system"),
@@ -598,11 +791,9 @@ fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Re
                 (2, "content", "assistant"),
                 (2, "reasoning_content", "reasoning"),
             ] {
-                let mut expected = text(role);
+                let mut expected = text(role).replace("hiddenvalue", "[REDACTED]");
                 if redact {
-                    expected = expected
-                        .replace("/Users/alice", "~")
-                        .replace("hiddenvalue", "[REDACTED]");
+                    expected = expected.replace("/Users/alice", "~");
                 }
                 assert_eq!(row["messages"][index][field], expected);
             }

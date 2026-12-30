@@ -35,7 +35,8 @@ export function ImportExportSheet(props: Props) {
   );
 }
 
-type Result = { ok: string } | { error: string } | null;
+/** `path` is set when the export was refused because of that output path. */
+type Result = { ok: string } | { error: string; path?: string } | null;
 
 function useSubmit() {
   const [busy, setBusy] = useState(false);
@@ -105,21 +106,39 @@ function ImportForm({ dropped, onImported, onClose }: Props) {
   );
 }
 
+/** The backend words these for the CLI too, so they mention its flag and are only in English. */
+const OUTPUT_EXISTS = /^Output exists\b/;
+const PATH_REFUSED = /^(Unsafe (export|dataset) path|Expected a local drive path|Cannot export over the desktop index or CLI state)\b/;
+
 function ExportForm({ current, listTotal, loadListIds, onClose }: Props) {
   const api = useApi();
   const t = useMessages();
   const [scope, setScope] = useState<"current" | "list">(current ? "current" : "list");
   const [path, setPath] = useState("~/Downloads/trajectories.jsonl");
   const [redact, setRedact] = useState(true);
+  // Consent covers one export to the path on screen, so submitting or editing the path withdraws it.
+  const [overwrite, setOverwrite] = useState(false);
   const { busy, result, submit } = useSubmit();
+  // A refusal says nothing about any other path, even if it arrives after the path was edited.
+  const refusedPath = result && "path" in result ? result.path : undefined;
+  const refused = refusedPath === path;
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
+        setOverwrite(false);
         void submit(async () => {
           const ids = scope === "current" && current ? [current.id] : await loadListIds();
-          const report = await api.exportDataset(ids, path.trim(), redact);
-          return { ok: t.transfer.exported(report.exported, report.output_path) };
+          // Send the path exactly as shown: on Unix, surrounding spaces name a different file.
+          try {
+            const report = await api.exportDataset(ids, path, redact, overwrite);
+            return { ok: t.transfer.exported(report.exported, report.output_path) };
+          } catch (e) {
+            const error = errorMessage(e);
+            if (OUTPUT_EXISTS.test(error)) return { error: t.transfer.outputExists(path), path };
+            if (PATH_REFUSED.test(error)) return { error: t.transfer.pathRefused(error), path };
+            throw e;
+          }
         });
       }}
     >
@@ -138,22 +157,43 @@ function ExportForm({ current, listTotal, loadListIds, onClose }: Props) {
       </fieldset>
       <label>
         {t.transfer.saveTo}
-        <input className="mono" value={path} onChange={(e) => setPath(e.target.value)} spellCheck={false} />
+        <input
+          className="mono"
+          value={path}
+          onChange={(e) => {
+            setPath(e.target.value);
+            setOverwrite(false);
+          }}
+          aria-invalid={refused}
+          aria-describedby={refused ? RESULT_ID : undefined}
+          spellCheck={false}
+        />
       </label>
       <label className="check">
         <input type="checkbox" checked={redact} onChange={(e) => setRedact(e.target.checked)} />
         {t.transfer.redact}
       </label>
-      <Footer result={result} onClose={onClose} action={busy ? t.transfer.exporting : t.transfer.export} disabled={busy || !path.trim() || (scope === "list" && listTotal === 0)} />
+      <div className="field">
+        <label className="check">
+          <input type="checkbox" checked={overwrite} disabled={busy} onChange={(e) => setOverwrite(e.target.checked)} aria-describedby="overwrite-hint" />
+          {t.transfer.overwrite}
+        </label>
+        <p className="note" id="overwrite-hint">
+          {t.transfer.overwriteHint}
+        </p>
+      </div>
+      <Footer result={refusedPath === undefined || refused ? result : null} onClose={onClose} action={busy ? t.transfer.exporting : t.transfer.export} disabled={busy || !path.trim() || (scope === "list" && listTotal === 0)} />
     </form>
   );
 }
+
+const RESULT_ID = "transfer-result";
 
 function Footer({ result, action, disabled, onClose }: { result: Result; action: string; disabled: boolean; onClose: () => void }) {
   const t = useMessages();
   return (
     <>
-      <p className={result && "error" in result ? "result danger" : "result"} role="status">
+      <p className={result && "error" in result ? "result danger" : "result"} id={RESULT_ID} role="status">
         {result && ("error" in result ? result.error : result.ok)}
       </p>
       <div className="sheet-actions">

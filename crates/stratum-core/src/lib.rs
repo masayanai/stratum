@@ -1,20 +1,24 @@
 //! SQLite-backed trajectory index. Each source update and its cursor commit together.
 mod index;
+mod legacy;
 mod lineage;
+mod private;
 mod profiles;
 mod query;
+mod search;
 mod sync;
 mod watch;
 mod wrappers;
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+pub use private::lock_index;
 pub use stratum_types::PREVIEW_BYTES;
 pub use sync::discover_and_sync;
 pub use watch::watch_sessions;
@@ -35,7 +39,11 @@ pub struct Store {
 }
 
 fn configure(db: &Connection, reader: bool) -> Result<()> {
+    // Even reading user_version can wait on an exclusive rollback-journal writer.
     db.busy_timeout(Duration::from_secs(5))?;
+    if !reader {
+        supported_version(db)?;
+    }
     db.execute_batch("PRAGMA temp_store = MEMORY")?;
     // Readers live for one request and can overlap. A large mapping per reader
     // keeps pages resident long after a sequential scan has passed them.
@@ -47,17 +55,89 @@ fn configure(db: &Connection, reader: bool) -> Result<()> {
     Ok(())
 }
 
+/// Upstream Stratum defined v5 and v6. This fork's own v5 and v6 became v7 and v8.
+const SCHEMA_VERSION: i64 = 8;
+
+fn supported_version(db: &Connection) -> Result<i64> {
+    let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    anyhow::ensure!(
+        (0..=SCHEMA_VERSION).contains(&version),
+        "unsupported index version {version}"
+    );
+    Ok(version)
+}
+
+const WAL_PRAGMA: &str = "PRAGMA journal_mode = WAL";
+
+fn set_locking_mode(db: &Connection, mode: &str) -> Result<()> {
+    let actual: String =
+        db.pragma_update_and_check(Some("main"), "locking_mode", mode, |row| row.get(0))?;
+    anyhow::ensure!(actual == mode, "could not set {mode} locking mode");
+    Ok(())
+}
+
+fn prepare_wal(db: &mut Connection) -> Result<Option<rusqlite::Statement<'_>>> {
+    // SQLite cannot switch an in-memory or temporary database to WAL.
+    if db.path() == Some("") {
+        return Ok(None);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    supported_version(&tx)?;
+    let mode: String = tx.query_row("PRAGMA main.journal_mode", [], |row| row.get(0))?;
+    if mode == "wal" {
+        tx.rollback()?;
+        return Ok(None);
+    }
+
+    // SQLite requires autocommit for the WAL switch. Keep the file lock
+    // acquired by BEGIN EXCLUSIVE across COMMIT and statement preparation.
+    set_locking_mode(&tx, "exclusive")?;
+    tx.commit()?;
+    let switch = db.prepare(WAL_PRAGMA)?;
+    // NORMAL releases the lock only after the next database access. Make
+    // that access the switch itself so WAL can use shared memory and readers.
+    set_locking_mode(db, "normal")?;
+    Ok(Some(switch))
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut db = Connection::open(path)?;
+        Self::initialize_writer(private::connect(path.as_ref(), false)?)
+    }
+
+    fn initialize_writer(mut db: Connection) -> Result<Self> {
         configure(&db, false)?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(
-            (0..=6).contains(&version),
-            "unsupported index version {version}"
-        );
+        let schema = Self::prepare_schema(&mut db)?;
+        Self::migrate(db, schema)
+    }
+
+    fn prepare_schema(db: &mut Connection) -> Result<&'static str> {
+        // Only the leading connection settings run outside the DDL transaction.
+        let mut schema = include_str!("schema.sql");
+        while schema.starts_with("PRAGMA ") {
+            let (pragma, rest) = schema.split_once(';').expect("terminated schema PRAGMA");
+            match pragma {
+                WAL_PRAGMA => {
+                    if let Some(mut switch) = prepare_wal(db)? {
+                        let mode: String = switch.query_one([], |row| row.get(0))?;
+                        anyhow::ensure!(mode == "wal", "could not enable WAL (mode {mode})");
+                    }
+                }
+                "PRAGMA foreign_keys = ON" | "PRAGMA synchronous = NORMAL" => {
+                    db.execute_batch(pragma)?;
+                }
+                _ => anyhow::bail!("unexpected index setup pragma: {pragma}"),
+            }
+            schema = rest.trim_start();
+        }
+        Ok(schema)
+    }
+
+    fn migrate(mut db: Connection, schema: &str) -> Result<Self> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A writer may have committed since the WAL transition.
+        let version = supported_version(&tx)?;
+        tx.execute_batch(schema)?;
         if version < 1 {
             tx.execute_batch(include_str!("v1.sql"))?;
         }
@@ -71,11 +151,27 @@ impl Store {
         if version < 4 {
             tx.execute_batch(include_str!("v4.sql"))?;
         }
-        if version < 5 {
+        // From here on, the number alone does not tell what an index holds: this
+        // fork once used 5 and 6 for the changes that are v7 and v8 now. Look for
+        // the result of each step, so that none is skipped or run twice.
+        let missing =
+            |sql: &str| -> Result<bool> { Ok(version < 5 || !tx.prepare(sql)?.exists([])?) };
+        if missing("SELECT 1 FROM sqlite_schema WHERE name='search' AND sql LIKE '%trigram%'")? {
             tx.execute_batch(include_str!("v5.sql"))?;
         }
-        if version < 6 {
+        if missing("SELECT 1 FROM sqlite_schema WHERE name='hf_redactions'")? {
             tx.execute_batch(include_str!("v6.sql"))?;
+            legacy::preflight(&tx)?;
+        }
+        if missing("SELECT 1 FROM pragma_table_info('invocations') WHERE name='continues'")? {
+            tx.execute_batch(include_str!("v7.sql"))?;
+        }
+        if missing("SELECT 1 FROM sqlite_schema WHERE name='launchers'")? {
+            tx.execute_batch(include_str!("v8.sql"))?;
+        }
+        // Each step sets its own number, but the last one to run may not be v8.
+        if supported_version(&tx)? != SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if version < 4 {
             // Resolution needs the current schema, so it follows every migration.
@@ -89,6 +185,7 @@ impl Store {
             lineage::resolve(&tx, &ids)?;
         }
         tx.commit()?;
+        legacy::resume(&mut db)?;
         Ok(Self {
             db,
             database_sync: Default::default(),
@@ -98,13 +195,208 @@ impl Store {
     /// One read-only WAL snapshot per IPC request, released when the reader drops.
     /// This keeps page totals and multi-query detail responses consistent during sync.
     pub fn open_reader(path: impl AsRef<Path>) -> Result<Self> {
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = private::connect(path.as_ref(), true)?;
         configure(&db, true)?;
+        // Keep the request snapshot deferred until the first application query.
+        legacy::require_clean(&db)?;
         db.execute_batch("BEGIN DEFERRED")?;
         Ok(Self {
             db,
             database_sync: Default::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod migration_locks {
+    use super::*;
+
+    fn preflight(path: &Path) -> Result<(Connection, Connection)> {
+        let other = Connection::open(path)?;
+        other.busy_timeout(Duration::ZERO)?;
+        other.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE sentinel(value TEXT);
+             INSERT INTO sentinel VALUES('original');",
+        )?;
+        let db = Connection::open(path)?;
+        configure(&db, false)?;
+        Ok((db, other))
+    }
+
+    #[test]
+    fn rejected_preflight_sets_only_the_busy_timeout() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        // Do not let rusqlite's default timeout mask a missing or late setup.
+        db.busy_timeout(Duration::ZERO)?;
+        db.execute_batch("PRAGMA user_version = 9; PRAGMA cache_size = -123;")?;
+        let error = configure(&db, false).unwrap_err();
+        assert_eq!(error.to_string(), "unsupported index version 9");
+        let timeout: u32 = db.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        let cache: i32 = db.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
+        assert_eq!(timeout, 5000);
+        assert_eq!(cache, -123);
+        Ok(())
+    }
+
+    #[test]
+    fn open_waits_for_exclusive_writer_then_reads_its_committed_version() -> Result<()> {
+        use std::sync::{mpsc, Barrier};
+
+        let dir = tempfile::tempdir()?;
+        for version in [0, 9, -1] {
+            let path = dir.path().join(format!("contended-{version}.db"));
+            let mut writer = Connection::open(&path)?;
+            writer.execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE sentinel(value TEXT);",
+            )?;
+            let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+            lock.pragma_update(None, "user_version", version)?;
+
+            // Clear rusqlite's default and prove this same connection gets
+            // SQLITE_BUSY until Stratum installs its timeout.
+            let opener = Connection::open(&path)?;
+            opener.busy_timeout(Duration::ZERO)?;
+            let blocked = opener
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+                .unwrap_err();
+            assert_eq!(
+                blocked.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+
+            let ready = Barrier::new(2);
+            let (send, receive) = mpsc::channel();
+            std::thread::scope(|scope| -> Result<()> {
+                scope.spawn(|| {
+                    ready.wait();
+                    send.send(Store::initialize_writer(opener).map(drop))
+                        .unwrap();
+                });
+                ready.wait();
+                let early = receive.recv_timeout(Duration::from_millis(100));
+                lock.commit()?;
+                assert!(
+                    matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                    "open returned before commit: {early:?}"
+                );
+                let result = receive.recv_timeout(Duration::from_secs(10))?;
+                if version == 0 {
+                    result?;
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("unsupported index version {version}")
+                    );
+                }
+                Ok(())
+            })?;
+            let actual: i32 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(actual, if version == 0 { 8 } else { version });
+            if version != 0 {
+                let sql: String =
+                    writer.query_one("SELECT sql FROM sqlite_schema", [], |r| r.get(0))?;
+                assert_eq!(sql, "CREATE TABLE sentinel(value TEXT)");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn version_committed_after_preflight_prevents_wal_and_ddl() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for version in [9, -1] {
+            let path = dir.path().join(format!("race-{version}.db"));
+            let (mut db, other) = preflight(&path)?;
+            other.pragma_update(None, "user_version", version)?;
+            drop(other);
+            let original = std::fs::read(&path)?;
+
+            let error = Store::prepare_schema(&mut db).unwrap_err();
+            drop(db);
+            assert_eq!(
+                error.to_string(),
+                format!("unsupported index version {version}")
+            );
+            assert!(std::fs::read(&path)? == original, "index bytes changed");
+            for extension in ["db-wal", "db-shm", "db-journal"] {
+                assert!(!path.with_extension(extension).try_exists()?);
+            }
+            let check = Connection::open(&path)?;
+            let mode: String = check.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            assert_eq!(mode, "delete");
+            let sql: String = check.query_one("SELECT sql FROM sqlite_schema", [], |r| r.get(0))?;
+            assert_eq!(sql, "CREATE TABLE sentinel(value TEXT)");
+            assert_eq!(
+                check.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                version
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn version_committed_after_wal_is_rejected_before_schema_ddl() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for version in [9, -1] {
+            let path = dir.path().join(format!("after-wal-{version}.db"));
+            let (mut db, other) = preflight(&path)?;
+            let schema = Store::prepare_schema(&mut db)?;
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            assert_eq!(mode, "wal");
+            other.pragma_update(None, "user_version", version)?;
+
+            let error = Store::migrate(db, schema)
+                .err()
+                .expect("unsupported index opened");
+            assert_eq!(
+                error.to_string(),
+                format!("unsupported index version {version}")
+            );
+            let sql: String = other.query_one("SELECT sql FROM sqlite_schema", [], |r| r.get(0))?;
+            assert_eq!(sql, "CREATE TABLE sentinel(value TEXT)");
+            assert_eq!(
+                other.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                version
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn competing_writer_is_locked_out_until_wal_switch_finishes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for version in [9, -1] {
+            let path = dir.path().join(format!("locked-{version}.db"));
+            let (mut db, other) = preflight(&path)?;
+            let mut switch = prepare_wal(&mut db)?.expect("rollback journal needs WAL");
+            // The validation transaction has already committed. Try the competing
+            // write immediately before stepping the actual WAL statement.
+            let assert_busy = || {
+                let error = other
+                    .pragma_update(None, "user_version", version)
+                    .unwrap_err();
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+            };
+            assert_busy();
+            let mut rows = switch.query([])?;
+            assert_eq!(rows.next()?.unwrap().get::<_, String>(0)?, "wal");
+            assert_busy();
+            assert!(rows.next()?.is_none());
+            drop(rows);
+            drop(switch);
+            assert_eq!(supported_version(&other)?, 0);
+            // Normal locking must let the same writer proceed with this connection open.
+            other.pragma_update(None, "user_version", version)?;
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                version
+            );
+        }
+        Ok(())
     }
 }
 
@@ -159,7 +451,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
         let db = &store.db;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            6
+            8
         );
         assert_eq!(
             db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
@@ -223,7 +515,7 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
             include_str!("../../../fixtures/pi/pi-session.jsonl"),
         ),
     ];
-    let to_v5 = "DROP TRIGGER forget_child;
+    let to_v7 = "DROP TRIGGER forget_child;
          DROP TRIGGER forget_direct;
          DROP TRIGGER forget_wrapped;
          DROP TABLE launchers;
@@ -234,11 +526,12 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
          ALTER TABLE invocations DROP COLUMN projects;
          ALTER TABLE invocations DROP COLUMN task;
          ALTER TABLE invocations DROP COLUMN pending;
-         PRAGMA user_version = 5;";
-    let to_v4 = "ALTER TABLE invocations DROP COLUMN continues;
+         PRAGMA user_version = 7;";
+    let to_v6 = "ALTER TABLE invocations DROP COLUMN continues;
          ALTER TABLE invocations DROP COLUMN uncounted;
-         PRAGMA user_version = 4;";
-    for steps in [&[to_v5][..], &[to_v5, to_v4]] {
+         PRAGMA user_version = 6;";
+    let to_v4 = "DROP TABLE hf_redactions; PRAGMA user_version = 4;";
+    for steps in [&[to_v7][..], &[to_v7, to_v6], &[to_v7, to_v6, to_v4]] {
         let path = root.join(format!("index-{}.sqlite", steps.len()));
         let mut store = Store::open(&path)?;
         for (adapter, log, text) in &logs {

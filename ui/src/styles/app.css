@@ -429,6 +429,22 @@ time {
   opacity: 1;
 }
 
+/* On is green and a problem red; the label says which. Off shows nothing. */
+.rail-item:is([data-cli="on"], [data-cli="problem"])::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone-reasoning);
+}
+
+.rail-item[data-cli="problem"]::before {
+  background: var(--danger);
+}
+
 .list-pane {
   position: relative;
   flex: none;
@@ -1720,9 +1736,11 @@ dialog::backdrop {
   font-size: 12px;
 }
 
+/* Ends above the window's lower edge at the smallest window size, and scrolls there. */
 .sheet {
   width: min(480px, calc(100vw - 48px));
   margin: 14vh auto auto;
+  max-height: calc(86vh - 24px);
 }
 
 .sheet .dialog-body {
@@ -1738,6 +1756,10 @@ dialog::backdrop {
 .sheet .field {
   display: grid;
   gap: 8px;
+}
+
+.sheet .check + .note {
+  margin: -6px 0 0 21px;
 }
 
 .sheet .link {
@@ -1797,4 +1819,37 @@ dialog::backdrop {
 
 .result.danger {
   color: var(--danger);
+}
+
+.cli .dialog-body,
+.cli-scope {
+  display: grid;
+  gap: 12px;
+}
+
+.cli-scope {
+  color: var(--ink-2);
+}
+
+.cli .command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 10px;
+  border-radius: 6px;
+  background: var(--sunk);
+}
+
+.cli .command code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sheet .note {
+  padding: 0;
+}
+
+.cli [aria-disabled="true"] {
+  opacity: 0.4;
 }

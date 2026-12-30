@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeBuildCommand": "pnpm build && node ../scripts/prepare-cli.mjs"
+  },
+  "bundle": {
+    "externalBin": ["../target/sidecars/stratum-cli"]
+  }
+}

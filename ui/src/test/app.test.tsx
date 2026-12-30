@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StratumApi } from "../api";
@@ -33,6 +33,32 @@ describe("App", () => {
   it("opens the newest trajectory on first launch", async () => {
     await open("", "Move billing webhooks to the outbox table");
     expect(location.hash).toContain("opencode");
+  });
+
+  it("reopens a newest-first list with an out-of-range stored session and step", async () => {
+    const detail = await api.getSessionDetail(CODEX);
+    detail.summary.started_at_ms = 9_000_000_000_000_000;
+    detail.events[0]!.timestamp_ms = -9_000_000_000_000_000;
+    const other = (await api.listSessions({ limit: 1 })).sessions[0]!;
+    vi.spyOn(api, "listSessions").mockResolvedValue({ sessions: [detail.summary, other], total: 2 });
+    vi.spyOn(api, "getSessionDetail").mockResolvedValue(detail);
+    localStorage.setItem("stratum.inspector", "true");
+
+    for (let launch = 0; launch < 2; launch++) {
+      const user = await open("");
+      const list = within(screen.getByRole("region", { name: "Trajectories" }));
+      const row = list.getByTitle(TITLE);
+      expect(row.getAttribute("aria-current")).toBe("true");
+      expect(within(row).getByTitle("—").textContent).toBe("—");
+      expect(within(list.getByTitle(other.title)).getByTitle(/JST$/)).toBeTruthy();
+      const inspector = within(screen.getByRole("complementary", { name: "Inspector" }));
+      expect(inspector.getByText("—")).toBeTruthy();
+      await user.keyboard("j");
+      expect(inspector.getByTitle("—")).toBeTruthy();
+      await user.keyboard("3");
+      expect(await screen.findByText(/trajectories, \d+% of graded runs passed/)).toBeTruthy();
+      cleanup();
+    }
   });
 
   it("moves with j and k, and inspects with Enter", async () => {

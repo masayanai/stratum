@@ -223,6 +223,18 @@ export interface CohortAnalytics {
   clusters: { label: string; session_ids: string[] }[];
 }
 
+export interface CliStatus {
+  /** The saved choice. */
+  enabled: boolean;
+  /** Whether connections are accepted now. */
+  running: boolean;
+  protocol_version: number;
+  /** For the CLI, never for this UI, which only speaks IPC. */
+  endpoint: string | null;
+  /** Why the last change, or restoring the choice at launch, went wrong. */
+  error: string | null;
+}
+
 /** One method per Tauri command, plus the live event subscription. */
 export interface StratumApi {
   discoverAndSync(forceFull?: boolean): Promise<SyncReport>;
@@ -234,8 +246,14 @@ export interface StratumApi {
   getLineageTree(sessionId: string): Promise<LineageGraph>;
   searchGlobal(query: string, filter?: SessionFilter, limit?: number): Promise<SearchHit[]>;
   importDataset(paths: string[], datasetName?: string): Promise<ImportReport>;
-  exportDataset(sessionIds: string[], outputPath: string, redactSecrets: boolean): Promise<ExportReport>;
+  /** `force` replaces an existing file. Pass true only for a choice the user made for this export. */
+  exportDataset(sessionIds: string[], outputPath: string, redactSecrets: boolean, force: boolean): Promise<ExportReport>;
   getCohortAnalytics(filter: SessionFilter): Promise<CohortAnalytics>;
+  getCliStatus(): Promise<CliStatus>;
+  /** A change that fails still resolves, with `error` set. Turning it on issues a new token. */
+  setCliEnabled(enabled: boolean): Promise<CliStatus>;
+  /** Replaces the token without closing the endpoint. */
+  rotateCliToken(): Promise<CliStatus>;
   onSessionUpdated(handler: (sessionId: string) => void): () => void;
   /** Absolute paths of files dropped on the window. */
   onFilesDropped(handler: (paths: string[]) => void): () => void;

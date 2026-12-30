@@ -1,19 +1,9 @@
-use crate::{profiles, Store};
+use crate::{profiles, search::SearchTerms, Store};
 use anyhow::Result;
 use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use stratum_analytics::Engine;
 use stratum_types::*;
-
-// Treat arbitrary user input as literal token prefixes, including shell punctuation.
-fn terms(query: &str) -> String {
-    query
-        .split_whitespace()
-        .take(32)
-        .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 fn filters(filter: &SessionFilter) -> Result<(String, Vec<Value>)> {
     let mut sql = String::from(" WHERE 1");
@@ -71,10 +61,18 @@ fn filters(filter: &SessionFilter) -> Result<(String, Vec<Value>)> {
 
 pub(crate) fn decode<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
     serde_json::from_slice(row.get_ref(column)?.as_bytes()?).map_err(|err| {
+        // Serde may quote the entire stored value in an unknown-variant
+        // diagnostic. Retain the location without putting that data in the
+        // SQLite error or its source chain.
         rusqlite::Error::FromSqlConversionFailure(
             column,
             rusqlite::types::Type::Text,
-            Box::new(err),
+            format!(
+                "invalid index JSON at line {}, column {}",
+                err.line(),
+                err.column()
+            )
+            .into(),
         )
     })
 }
@@ -82,8 +80,10 @@ pub(crate) fn decode<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> rusql
 fn session_filters(filter: &SessionFilter) -> Result<(String, Vec<Value>)> {
     let (mut sql, mut args) = filters(filter)?;
     if let Some(query) = filter.query.as_deref().filter(|q| !q.trim().is_empty()) {
-        sql.push_str(" AND s.id IN (SELECT session_id FROM search WHERE search MATCH ?)");
-        args.push(terms(query).into());
+        let predicate = SearchTerms::parse(query)?.predicate(&mut args);
+        sql.push_str(&format!(
+            " AND s.id IN (SELECT session_id FROM search WHERE {predicate})"
+        ));
     }
     Ok((sql, args))
 }
@@ -164,24 +164,32 @@ impl Store {
         Ok(SessionListResponse { sessions, total })
     }
 
+    /// Find events containing every whitespace-separated literal in one body.
+    /// Like the session query filter, this searches substrings, so `cat` matches
+    /// `scat` and `concatenation`. Only the session filter includes metadata.
     pub fn search_global(
         &self,
         query: &str,
         filter: &SessionFilter,
         limit: Option<u32>,
     ) -> Result<Vec<SearchHit>> {
-        if query.trim().is_empty() {
+        let Some(first_word) = query.split_whitespace().next() else {
             return Ok(vec![]);
-        }
-        let (sql, mut args) = filters(filter)?;
-        args.push(terms(query).into());
+        };
+        let terms = SearchTerms::parse(query)?;
+        let mut args = Vec::new();
+        let snippet = terms.snippet_sql(&mut args);
+        let (sql, filter_args) = filters(filter)?;
+        args.extend(filter_args);
+        let predicate = terms.predicate(&mut args);
+        let order = terms.order();
         args.push(limit.or(filter.limit).unwrap_or(50).min(500).into());
         args.push(filter.offset.unwrap_or(0).into());
         let mut stmt = self.db.prepare(&format!(
             "SELECT s.id,search.event_index,s.title,json_quote(s.harness),
-             substr(snippet(search,0,'','','…',24),1,512)
+             CASE WHEN instr(search.body, char(0)) = 0 THEN {snippet} END,search.rowid
              FROM search JOIN sessions s ON s.id=search.session_id {sql}
-             AND search.rowid > 0 AND search MATCH ? ORDER BY rank LIMIT ? OFFSET ?"
+             AND search.rowid > 0 AND {predicate} ORDER BY {order} LIMIT ? OFFSET ?"
         ))?;
         let hits = stmt
             .query_map(params_from_iter(&args), |row| {
@@ -190,7 +198,10 @@ impl Store {
                     event_index: row.get(1)?,
                     title: row.get(2)?,
                     harness: decode(row, 3)?,
-                    snippet: row.get(4)?,
+                    snippet: match row.get(4)? {
+                        Some(snippet) => snippet,
+                        None => terms.nul_snippet(&self.db, row.get(5)?, first_word)?,
+                    },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -203,6 +214,28 @@ impl Store {
             .query_row("SELECT summary FROM sessions WHERE id=?", [id], |row| {
                 decode(row, 0)
             })?)
+    }
+
+    /// Offset counts rows, even if an imported session has gaps in event indices.
+    /// An unknown session is distinct from a known session with an empty page.
+    pub fn get_session_events(
+        &self,
+        id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SessionEventPage> {
+        let total = self.db.query_row(
+            "SELECT (SELECT count(*) FROM events WHERE session_id=s.id) FROM sessions s WHERE id=?",
+            [id],
+            |row| row.get(0),
+        )?;
+        let mut stmt = self.db.prepare(
+            "SELECT preview FROM events WHERE session_id=? ORDER BY event_index LIMIT ? OFFSET ?",
+        )?;
+        let events = stmt
+            .query_map(params![id, limit.min(1000), offset], |row| decode(row, 0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(SessionEventPage { events, total })
     }
 
     pub fn get_event_full_payload(&self, id: &str, index: u32) -> Result<EventFullPayload> {
@@ -328,29 +361,53 @@ impl Store {
         Ok(sample)
     }
 
+    fn profile_insights(
+        &self,
+        summary: &SessionSummary,
+        previews: Option<&[TrajectoryEvent]>,
+    ) -> Result<TrajectoryInsights> {
+        let cached = self
+            .db
+            .query_row(
+                "SELECT a.insights,a.profile FROM sessions s
+                 JOIN session_analytics a ON a.session_pk=s.pk WHERE s.id=? AND a.profile IS NOT NULL",
+                [&summary.id],
+                |row| Ok((decode(row, 0)?, decode(row, 1)?)),
+            )
+            .optional()?;
+        let (mut insights, target) = match cached {
+            Some(pair) => pair,
+            // An upgraded index can be read before profile backfill finishes.
+            None => match previews {
+                Some(events) => Engine.precompute(summary, events),
+                None => Engine.precompute(summary, &profiles::events(&self.db, &summary.id)?),
+            },
+        };
+        let candidates =
+            self.recent_profiles("WHERE s.id <> ?", vec![summary.id.clone().into()], 150)?;
+        insights.similar_sessions = Engine.similar_profiles(&target, &candidates, 5);
+        Ok(insights)
+    }
+
+    pub fn get_rollout_analysis(&self, id: &str) -> Result<RolloutAnalysis> {
+        let summary = self.summary(id)?;
+        Ok(RolloutAnalysis {
+            insights: self.profile_insights(&summary, None)?,
+            lineage: self.get_lineage_tree(id)?,
+            summary,
+        })
+    }
+
     pub fn get_session_detail(&self, id: &str, analytics: &dyn Analytics) -> Result<SessionDetail> {
         let trajectory = Trajectory {
             summary: self.summary(id)?,
             events: profiles::events(&self.db, id)?,
         };
-        let predicate = "WHERE s.id <> ?";
-        let args = vec![id.to_owned().into()];
         let insights = if analytics.supports_profiles() {
-            let (mut insights, target): (TrajectoryInsights, SessionProfile) = self
-                .db
-                .query_row(
-                    "SELECT a.insights,a.profile FROM sessions s
-                     JOIN session_analytics a ON a.session_pk=s.pk WHERE s.id=? AND a.profile IS NOT NULL",
-                    [id],
-                    |row| Ok((decode(row, 0)?, decode(row, 1)?)),
-                )
-                .optional()?
-                .unwrap_or_else(|| Engine.precompute(&trajectory.summary, &trajectory.events));
-            let candidates = self.recent_profiles(predicate, args, 150)?;
-            insights.similar_sessions = Engine.similar_profiles(&target, &candidates, 5);
-            insights
+            self.profile_insights(&trajectory.summary, Some(&trajectory.events))?
         } else {
-            let candidates = self.recent_trajectories(predicate, args, 150)?;
+            let candidates =
+                self.recent_trajectories("WHERE s.id <> ?", vec![id.to_owned().into()], 150)?;
             analytics.analyze_in_cohort(&trajectory, &candidates)
         };
         Ok(SessionDetail {
@@ -413,33 +470,60 @@ impl Store {
     }
 
     pub fn session_for_export(&self, id: &str) -> Result<ParsedSession> {
-        let summary = self.summary(id)?;
-        let events = profiles::events(&self.db, id)?;
-        let payloads = self
-            .db
-            .prepare(
-                "SELECT p.payload FROM events e JOIN payloads p ON p.event_pk=e.pk
-             WHERE e.session_id=? ORDER BY e.event_index",
-            )?
-            .query_map([id], |row| decode(row, 0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let edges = self
-            .db
-            .prepare("SELECT edge FROM lineage WHERE owner=?")?
-            .query_map([id], |row| decode(row, 0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(ParsedSession {
-            summary,
-            events,
-            payloads,
-            edges,
-        })
+        load_session(&self.db, self.summary(id)?)
     }
+}
+
+pub(super) fn load_session(
+    db: &rusqlite::Connection,
+    summary: SessionSummary,
+) -> Result<ParsedSession> {
+    let id = &summary.id;
+    let events = profiles::events(db, id)?;
+    let payloads = db
+        .prepare(
+            "SELECT p.payload FROM events e JOIN payloads p ON p.event_pk=e.pk
+             WHERE e.session_id=? ORDER BY e.event_index",
+        )?
+        .query_map([id], |row| decode(row, 0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let edges = db
+        .prepare("SELECT edge FROM lineage WHERE owner=?")?
+        .query_map([id], |row| decode(row, 0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ParsedSession {
+        summary,
+        events,
+        payloads,
+        edges,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_enum_is_absent_from_sqlite_conversion_errors() -> Result<()> {
+        let mut store = Store::open(":memory:")?;
+        let session = ParsedSession::new(SessionSummary::new(HarnessKind::Codex, "test", "test"));
+        store.upsert_sessions(&[session])?;
+        let invalid = format!("private-enum-\x1b\u{202e}{}", "界".repeat(100_000));
+        store.db.execute(
+            "UPDATE sessions SET summary=json_set(summary, '$.harness', ?)",
+            [&invalid],
+        )?;
+        let err = store.list_sessions(&SessionFilter::default()).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::FromSqlConversionFailure(..))
+        ));
+        let message = format!("{err:#}");
+        assert!(message.contains("invalid index JSON"));
+        assert!(message.len() < 256);
+        assert!(!message.contains("private-enum"));
+        Ok(())
+    }
 
     #[test]
     fn metadata_filters_sessions_but_only_events_produce_hits() -> Result<()> {

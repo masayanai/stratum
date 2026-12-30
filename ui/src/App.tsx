@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listSessions, type SessionSummary } from "./api";
+import { CliAccessDialog, cliState, useCliAccess } from "./components/CliAccess";
 import { CommandPalette, type Command } from "./components/CommandPalette";
 import { Header } from "./components/Header";
 import { Inspector } from "./components/Inspector";
@@ -31,6 +32,8 @@ export function App() {
   const [inspecting, setInspecting] = useStored<boolean>("stratum.inspector", false);
   const [palette, setPalette] = useState(false);
   const [transfer, setTransfer] = useState<TransferTab | null>(null);
+  const [cliOpen, setCliOpen] = useState(false);
+  const cli = useCliAccess();
   const [dropped, setDropped] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(PAGE);
@@ -84,6 +87,8 @@ export function App() {
     () =>
       api.onFilesDropped((paths) => {
         setDropped(paths);
+        setPalette(false);
+        setCliOpen(false);
         setTransfer("import");
       }),
     [api],
@@ -133,8 +138,9 @@ export function App() {
   const listed = list.data?.sessions.some((s) => s.id === sessionId);
   const activeId = listed ? sessionId : (current?.lineage.root_session_id ?? sessionId);
 
-  const overlay = palette || transfer !== null;
-  useHotkeys({ "mod+k": () => !transfer && setPalette(!palette) });
+  const sheet = transfer !== null || cliOpen;
+  const overlay = palette || sheet;
+  useHotkeys({ "mod+k": () => !sheet && setPalette(!palette) });
   useHotkeys(
     {
       "mod+b": () => setListOpen(!listOpen),
@@ -165,6 +171,7 @@ export function App() {
     { label: t.importDataset, run: () => setTransfer("import") },
     { label: t.palette.exportTrajectories, run: () => setTransfer("export") },
     { label: t.palette.rescan, run: () => void api.discoverAndSync(true).then(refresh, (e) => console.error("Rescan failed", e)) },
+    { label: t.cli.title, terms: "cli access terminal command line agent アクセス ターミナル コマンドライン エージェント", run: () => setCliOpen(true) },
     ...THEMES.filter((choice) => choice !== theme).map((choice) => ({
       label: t.palette.theme[choice],
       terms: `theme appearance ${choice} mode`,
@@ -186,6 +193,8 @@ export function App() {
             navigate({ source, dataset: null, model: null, ...(source === "hf_dataset" ? { project: null } : {}) });
           }}
           onImport={() => setTransfer("import")}
+          cli={cliState(cli)}
+          onCli={() => setCliOpen(true)}
         />
         {listOpen && (
           <div className="list-pane" style={{ width: listWidth }}>
@@ -283,6 +292,7 @@ export function App() {
         </main>
 
         {palette && <CommandPalette commands={commands} onOpen={openSession} onClose={() => setPalette(false)} />}
+        {cliOpen && <CliAccessDialog access={cli} onClose={() => setCliOpen(false)} />}
         {transfer && (
           <ImportExportSheet
             tab={transfer}

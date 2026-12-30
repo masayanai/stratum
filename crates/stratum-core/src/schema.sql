@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS by_edge_child ON edges(child_id);
 
 -- Positive rowids correspond to events, negative rowids to session metadata.
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
-    body, session_id UNINDEXED, event_index UNINDEXED, tokenize='unicode61'
+    body, session_id UNINDEXED, event_index UNINDEXED, tokenize='trigram remove_diacritics 1'
 );
 CREATE TRIGGER IF NOT EXISTS remove_session_search AFTER DELETE ON sessions BEGIN
     DELETE FROM search WHERE rowid = -old.pk;

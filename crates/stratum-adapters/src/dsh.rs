@@ -1,10 +1,16 @@
-use crate::{redact, util};
+use crate::{
+    hf_dataset::{
+        fits_json_budget, scrub_dates, valid_date, PayloadBudget, MAX_DECODED_BYTES, MAX_EVENTS,
+        MAX_ID_BYTES, MAX_RECORDS, MAX_RECORD_BYTES,
+    },
+    redact, util,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader, ErrorKind},
+    io::{BufRead, BufReader, ErrorKind, Read},
     path::{Path, PathBuf},
 };
 use stratum_types::{
@@ -58,7 +64,8 @@ impl HarnessAdapter for DeepSeekHarnessAdapter {
 
 fn parse_file(path: &Path) -> Result<stratum_types::ParsedSession> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let decoder = zstd::stream::read::Decoder::new(file).context("open DSH zstd stream")?;
+    let mut decoder = zstd::stream::read::Decoder::new(file).context("open DSH zstd stream")?;
+    decoder.window_log_max(MAX_DECODED_BYTES.ilog2())?;
     let mut input = BufReader::with_capacity(64 * 1024, decoder);
     let fallback_id = path
         .parent()
@@ -70,37 +77,93 @@ fn parse_file(path: &Path) -> Result<stratum_types::ParsedSession> {
     let mut calls = HashMap::<String, ToolCallMetadata>::new();
     let mut spawned = HashSet::<String>::new();
     let mut position = 0;
+    let mut decoded = 0;
+    let mut payloads = PayloadBudget::default();
     let mut line = Vec::new();
     loop {
-        // Read decoded bytes in bulk. DSH may finish without a final newline
-        // or leave the last zstd frame incomplete until the next snapshot.
-        let truncated = match input.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => false,
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => true,
-            Err(error) => return Err(error.into()),
-        };
+        // Keep slice decoding for multi-MiB tool outputs. If the previous
+        // object was incomplete, double the buffered prefix before retrying
+        // so a pretty-printed object is never reparsed once per line.
+        let target = (line.len() * 2).min(MAX_RECORD_BYTES).max(line.len() + 1);
+        let mut eof = false;
+        while line.len() < target {
+            let remaining = (MAX_DECODED_BYTES - decoded).min(MAX_RECORD_BYTES - line.len());
+            let before = line.len();
+            let result = input
+                .by_ref()
+                .take(remaining as u64 + 1)
+                .read_until(b'\n', &mut line);
+            let added = line.len() - before;
+            ensure!(
+                added <= remaining,
+                "DSH decoded byte or record limit exceeded"
+            );
+            decoded += added;
+            match result {
+                Ok(0) => eof = true,
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => eof = true,
+                Err(error) => return Err(error.into()),
+                Ok(_) => continue,
+            }
+            break;
+        }
+        ensure!(fits_json_budget(&line), "DSH JSON structure limit exceeded");
         let mut records = serde_json::Deserializer::from_slice(&line).into_iter::<Value>();
         for record in records.by_ref() {
-            let record = match record {
+            let mut record = match record {
                 Ok(record) => record,
                 Err(error) if error.is_eof() => break,
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("parse DSH record {}", position + 1));
+                    return Err(error).with_context(|| format!("parse DSH record {}", position + 1))
                 }
             };
+            ensure!(position < MAX_RECORDS, "DSH record count limit exceeded");
             if position == 0 {
                 parse_header(&record, &mut session)?;
+                ensure!(
+                    session.summary.id.len() <= MAX_ID_BYTES,
+                    "DSH session ID too long"
+                );
             } else {
+                scrub_dates(&mut record, &["time"]);
+                let data = record.get("data").unwrap_or(&record);
+                let stream = data
+                    .get("stream")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                ensure!(
+                    session.events.len() + stream <= MAX_EVENTS,
+                    "DSH event limit exceeded"
+                );
+                if record["type"] == "tool/call" {
+                    ensure!(
+                        data.get("name")
+                            .and_then(Value::as_str)
+                            .is_none_or(|name| name.len() <= MAX_ID_BYTES),
+                        "DSH tool name too long"
+                    );
+                }
+                let before = session.payloads.len();
                 parse_record(&record, &mut session, &mut calls, &mut spawned);
+                ensure!(
+                    session
+                        .summary
+                        .model
+                        .as_ref()
+                        .is_none_or(|name| name.len() <= MAX_ID_BYTES),
+                    "DSH model name too long"
+                );
+                payloads.add(&session.payloads[before..])?;
+                ensure!(
+                    session.events.len() <= MAX_EVENTS,
+                    "DSH event limit exceeded"
+                );
             }
             position += 1;
         }
-        if truncated {
+        if eof {
             break;
         }
-        // Preserve a partial object across line breaks and concatenated frames.
         line.drain(..records.byte_offset());
     }
     ensure!(position > 0, "empty DSH session");
@@ -120,7 +183,9 @@ fn parse_header(header: &Value, session: &mut stratum_types::ParsedSession) -> R
         session.summary.title = id;
     }
     session.summary.cwd = util::string(data.get("cwd"));
-    session.summary.started_at_ms = util::timestamp(data.get("createdAt")).unwrap_or(0);
+    session.summary.started_at_ms = util::timestamp(data.get("createdAt"))
+        .filter(|&ms| valid_date(ms))
+        .unwrap_or(0);
     session.summary.parent_session_id = ["parentSessionId", "parent_session_id", "parentId"]
         .into_iter()
         .find_map(|key| util::string(data.get(key)))
@@ -148,7 +213,7 @@ fn parse_record(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let data = record.get("data").unwrap_or(record);
-    let timestamp = util::timestamp(record.get("time"));
+    let timestamp = util::timestamp(record.get("time")).filter(|&ms| valid_date(ms));
     match kind {
         "user/message" => {
             let message = data.get("message").unwrap_or(data);
@@ -409,7 +474,16 @@ fn parse_assistant(
                     detail: content,
                 },
             };
-            let index = util::push(session, event_kind, timestamp, None, Some(record.clone()));
+            // Preserve the stream shape needed to restore clipped previews.
+            let raw = if stream.len() == 1 {
+                record.clone()
+            } else {
+                serde_json::json!({
+                    "type":"assistant/message","seq":record["seq"].as_u64(),
+                    "time":timestamp,"data":{"turn":data["turn"].as_u64(),"stream":[item]}
+                })
+            };
+            let index = util::push(session, event_kind, timestamp, None, Some(raw));
             stamp(session, index, record);
         }
     }
@@ -830,6 +904,59 @@ mod tests {
         fs::write(&path, compressed).unwrap();
         let complete = DeepSeekHarnessAdapter.parse(&path, 0, &[]).unwrap();
         assert!(complete.sessions[0].events.iter().any(|event| matches!(&event.kind, EventKind::AssistantOutput { content } if content == "complete after retry")));
+    }
+
+    #[test]
+    fn high_fanout_preserves_each_stream_item_once_and_bounds_decoding() -> Result<()> {
+        let mut stream = vec![json!({"type":"text-chunks","chunks":["ok"]}); 4096];
+        stream[0] = json!({"type":"reasoning-chunks","chunks":["a".repeat(5000)]});
+        let records = [
+            json!({"type":"session","id":"dsh","createdAt":i64::MIN}),
+            json!({"type":"assistant/message","seq":42,"time":i64::MAX,
+                "data":{"turn":3,"stream":stream}}),
+        ];
+        let input_len = records[1].to_string().len();
+        let (_dir, path) = compressed_records(&records);
+        let start = std::time::Instant::now();
+        let batch = DeepSeekHarnessAdapter.parse(&path, 0, &[])?;
+        let elapsed = start.elapsed();
+        let session = &batch.sessions[0];
+        assert_eq!(session.events.len(), 4096);
+        assert_eq!(session.summary.started_at_ms, 0);
+        assert!(session
+            .events
+            .iter()
+            .all(|e| e.timestamp_ms.is_none() && e.turn_index == 3));
+        assert!(session
+            .payloads
+            .iter()
+            .all(|payload| payload.raw.as_ref().unwrap()["data"]["stream"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1));
+        let first = &session.payloads[0].raw.as_ref().unwrap()["data"]["stream"][0];
+        assert_eq!(stream_text(first).len(), 5000);
+        let bytes: usize = session
+            .payloads
+            .iter()
+            .map(|p| p.raw.as_ref().unwrap().to_string().len())
+            .sum();
+        assert!(bytes < input_len * 5);
+        eprintln!(
+            "DSH 4096 stream entries: {elapsed:?}, {input_len} input bytes, {bytes} raw bytes"
+        );
+        zstd::stream::copy_encode(
+            std::io::repeat(b' ').take((MAX_RECORD_BYTES * 2) as u64),
+            File::create(&path)?,
+            1,
+        )?;
+        assert!(DeepSeekHarnessAdapter
+            .parse(&path, 0, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("limit"));
+        Ok(())
     }
 
     #[test]

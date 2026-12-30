@@ -107,6 +107,11 @@ mod tests {
         let reader = Store::open_reader(&path)?;
         let detail = reader.get_session_detail("codex:0", &Engine)?;
         assert_eq!(detail.insights.similar_sessions.len(), 5);
+        let rollout = reader.get_rollout_analysis("codex:0")?;
+        assert_eq!(
+            serde_json::to_value(rollout.insights)?,
+            serde_json::to_value(detail.insights)?
+        );
         let before = reader.cohort(&Default::default(), &Engine)?;
         assert_eq!(before.session_count, 70);
         let sync = writer.discover_and_sync(&[], false, |_| panic!("no source changes"));
@@ -139,6 +144,59 @@ mod tests {
             2
         );
         assert!(reader.get_session_detail("codex:two", &Engine).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn warmed_rollout_reads_neither_target_nor_candidate_previews() -> Result<()> {
+        let mut store = Store::open(":memory:")?;
+        store.upsert_sessions(&[example("one"), example("two")])?;
+        let detail = store.get_session_detail("codex:one", &Engine)?;
+        store
+            .db
+            .execute("UPDATE events SET preview='invalid'", [])?;
+        let analysis = store.get_rollout_analysis("codex:one")?;
+        assert_eq!(analysis.summary, detail.summary);
+        assert_eq!(
+            analysis.insights.similar_sessions[0].session_id,
+            "codex:two"
+        );
+        assert_eq!(
+            serde_json::to_value(analysis.insights)?,
+            serde_json::to_value(detail.insights)?
+        );
+        assert_eq!(
+            serde_json::to_value(analysis.lineage)?,
+            serde_json::to_value(detail.lineage)?
+        );
+        assert!(store.get_session_detail("codex:one", &Engine).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn event_pages_only_decode_requested_rows_in_index_order() -> Result<()> {
+        let mut store = Store::open(":memory:")?;
+        store.upsert_sessions(&[example("one"), example("two")])?;
+        // Insert in reverse order, with gaps, and corrupt the row just past the cap.
+        store.db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES(1000) UNION ALL SELECT i-1 FROM seq WHERE i>1)
+             INSERT INTO events(session_id,event_index,preview)
+             SELECT session_id, i*2, json_set(preview,'$.index',i*2) FROM seq,events
+             WHERE session_id='codex:one' AND event_index=0;
+             UPDATE events SET preview='invalid' WHERE event_index=2000;",
+        )?;
+        let page = store.get_session_events("codex:one", u32::MAX, 0)?;
+        assert_eq!(page.total, 1001);
+        assert_eq!(page.events.len(), 1000);
+        let page = store.get_session_events("codex:one", 2, 1)?;
+        assert_eq!(
+            page.events.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        let empty = store.get_session_events("codex:one", 1, 1001)?;
+        assert!(empty.events.is_empty());
+        assert_eq!(empty.total, 1001);
+        assert!(store.get_session_events("codex:missing", 5, 0).is_err());
         Ok(())
     }
 

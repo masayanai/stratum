@@ -9,12 +9,18 @@ publish.workspace = true
 stratum-types.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 regex.workspace = true
 parquet.workspace = true
+parquet-format-safe = "0.2"
 rusqlite.workspace = true
 flate2 = "1"
 zstd.workspace = true
 time = { version = "0.3", features = ["parsing"] }
-
-[dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }

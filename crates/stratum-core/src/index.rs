@@ -168,6 +168,19 @@ pub(crate) fn write(tx: &Connection, session: &ParsedSession, append: bool) -> R
         .query_row(params![id, serde_json::to_string(&summary)?], |row| {
             row.get(0)
         })?;
+    write_contents(tx, session, &summary, pk, append)
+}
+
+// The legacy importer has already updated exactly one existing owner by pk.
+// Share preview, FTS, payload, analytics and lineage indexing without upserting it.
+pub(super) fn write_contents(
+    tx: &Connection,
+    session: &ParsedSession,
+    summary: &SessionSummary,
+    pk: i64,
+    append: bool,
+) -> Result<()> {
+    let id = &summary.id;
     let mut search = tx.prepare_cached(
         "INSERT OR REPLACE INTO search(rowid,body,session_id,event_index) VALUES (?1,?2,?3,?4)",
     )?;
@@ -216,7 +229,7 @@ pub(crate) fn write(tx: &Connection, session: &ParsedSession, append: bool) -> R
             });
         let (preview, clipped) = prepare(event, &mut payload, &mut body)?;
         reload |= clipped;
-        unstarted += u32::from(crate::lineage::record(tx, &summary, event, &payload)?);
+        unstarted += u32::from(crate::lineage::record(tx, summary, event, &payload)?);
         let key = insert.insert(params![id, event.index, preview])?;
         if payload.raw.is_some()
             || payload.output.is_some()
@@ -237,9 +250,11 @@ pub(crate) fn write(tx: &Connection, session: &ParsedSession, append: bool) -> R
     }
     drop((body, encoded));
     ensure!(payloads.is_empty(), "payload without matching event");
+    let mut summary = Cow::Borrowed(summary);
     if unstarted > 0 {
         // Appends resume from the stored count, so correct it there too.
-        summary.subagent_count = summary.subagent_count.saturating_sub(unstarted);
+        let count = &mut summary.to_mut().subagent_count;
+        *count = count.saturating_sub(unstarted);
         tx.execute(
             "UPDATE sessions SET summary=? WHERE pk=?",
             params![serde_json::to_string(&summary)?, pk],
