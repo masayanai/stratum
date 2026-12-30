@@ -47,6 +47,7 @@ Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエ�
    - `user`、`assistant`、`fork-context-ref`、`custom-title` の 4 種のみを許可リストで取り込み、リクエスト本文、ルーティング認証情報、所有者情報、添付ファイルは取り込まない。
    - UUID 名のトランスクリプトでは、ファイル名と異なる `sessionId` を持つ複製履歴行を除外し、再開やフォーク時に元のセッションが上書きされないようにする。
    - `agentId`、`parentSessionId`、`toolUseResult.agentId`、および `fork-context-ref`（`parentLastUuid` と親の `Agent` または `Task` メッセージ UUID の一致）でサブエージェント系譜を結ぶ。
+   - 入力、出力、キャッシュのトークンはメッセージ ID ごとに一度だけ数える。Claude はコンテンツブロックごとに 1 行を記録し、各行にメッセージ全体の使用量を繰り返すためである。別のセッションの識別子を持つ複製行は除外する。複数のセッションのログに含まれるメッセージは、それぞれのセッションで一度ずつ数える。
 
 3. **OpenCode（`crates/stratum-adapters/src/opencode.rs`）**
    - `opencode.db` を読み取り専用（`PRAGMA query_only = ON`、キャッシュ 4 MiB、`mmap_size = 0`）で開き、同期ごとに単一の WAL スナップショットを固定する。

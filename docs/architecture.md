@@ -12,7 +12,7 @@ stratum/
 │   ├── stratum-types/      # Shared trajectory model, IPC/analytics/ingest traits, path normalization, shell spawn parser
 │   ├── stratum-adapters/   # 7 local harness adapters, Hugging Face dataset import/export, secret redaction
 │   ├── stratum-analytics/  # Pure-Rust phases, anomalies, MinHash/TF-IDF similarity, PAM clustering, narrative digests
-│   ├── stratum-core/       # SQLite WAL v9 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
+│   ├── stratum-core/       # SQLite WAL v10 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
 │   └── stratum-cli/        # Authenticated loopback RPC client with JSON/JSONL/table output
 ├── src-tauri/              # Tauri v2 desktop binary (13 async IPC commands, CLI bridge, window & event wiring)
 ├── ui/                     # React 19 + TypeScript + Vite frontend with @tanstack/react-virtual
@@ -26,11 +26,11 @@ stratum/
 | `stratum-types` | `serde`, `serde_json`, `anyhow`, `shell-words` | Canonical wire structs (`SessionSummary`, `TrajectoryEvent`, `LineageEdge`, `SessionFilter`, `SessionProfile`), `HarnessAdapter` and `Analytics` traits, cross-platform `home_dir`/`project_key`/`normalize_cwd`, and non-executing `SpawnHint::from_shell`. |
 | `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `parquet-format-safe`, `zstd`, `flate2`, `regex`, `time`, `sha2`, `tempfile`, `libc` (Unix), `windows-sys` (Windows) | Auto-discovery and parsing for 7 local harnesses, bounded HF dataset import, private atomic export, bundled SWE sample (`include_bytes!`), v2 import identities, and pre-index/pre-export secret redaction. |
 | `stratum-analytics` | `stratum-types` (pure `std`) | 7-phase cognitive classifier, 5 behavioral anomaly detectors, 64-permutation MinHash + sparse TF-IDF cosine engine, medoid clustering, and English digest/TTS generator. |
-| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v9 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
+| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v10 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
 | `stratum-cli` | `stratum-types`, `clap`, `serde`, `serde_json`, `dirs`, `ureq` | Argument validation, private discovery-state checks, authenticated loopback RPC, absolute desktop-local path conversion, JSON/JSONL/table rendering, and stable exit codes. |
 | `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2, `hyper`, `tokio`, `getrandom`, `subtle` | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 13 IPC handlers, the opt-in CLI bridge, and live `stratum://session-updated` emission. |
 
-## SQLite WAL Schema (v9) and Query Engine
+## SQLite WAL Schema (v10) and Query Engine
 
 `stratum-core` stores the index in a single bundled SQLite 3.55.0 file. The migration test asserts that the SQLite runtime matches the bundled headers and is at least 3.54.0. Connections are configured with:
 
@@ -63,7 +63,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `masking` | Which revisions of the masking rules this index was opened with (`revision`). When the rules cover more, all local logs are reread once, whatever the schema version. Rows whose log no longer exists keep their old text. |
 | `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
 
-### In-Place Migrations (v0 to v9)
+### In-Place Migrations (v0 to v10)
 
 `Store::open` upgrades existing databases inside an `IMMEDIATE` transaction without re-scanning unaffected logs:
 
@@ -76,6 +76,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 7. **v6 -> v7**: Adds `invocations.continues` and `invocations.uncounted`, and rereads all local logs once on the next sync, because the rules for what counts as a spawn changed. Sessions whose log files no longer exist keep their old rows.
 8. **v7 -> v8**: Adds the `launchers` table and `invocations.wrapped`, `projects`, `task` and `pending`, and rereads all local logs once more. An index that skips v7 is still reread only once.
 9. **v8 -> v9**: Adds `launchers.projects` and rereads all local logs once more to find the calls and scripts that start Grok. An index that skips v7 or v8 is still reread only once.
+10. **v9 -> v10**: Rereads the Claude Code logs once, because token usage is now counted once per message. Sessions whose log files no longer exist keep their old totals.
 
 Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, and keeps its launch data.
 
@@ -107,7 +108,7 @@ Session list, project, and cohort text filters search both event bodies and sess
 - **Parallel parsing**: Up to `MAX_WORKERS = 8` scoped worker threads (bounded by `available_parallelism`) parse groups of up to `MAX_INPUT_BYTES = 16 MiB` of unread bytes outside the database lock.
 - **Isolated heavy waves**: Compressed logs (`.zstd`, `.zst`, `.gz`) and files exceeding 16 MiB run in single-file waves and commit before the next file is parsed, preventing decompressed multi-megabyte payloads from piling up in memory.
 - **Short write transactions**: Commits batch up to `MAX_EVENTS = 5000` events or `WRITE_BUDGET = 30 ms` per transaction so UI readers and the live watcher are never starved. Each file and its cursor commit atomically; if a source file changes between parse and commit, the transaction rolls back, discards the stale file for the next sync, and retries surviving files cleanly.
-- **Append-only JSONL cursors**: `Codex`, `ClaudeCode`, and `Pi` opt into `supports_append()`. `read_complete_lines` advances `next_offset` only past complete newline-terminated lines, preserving torn UTF-8 tails for the next pass. On append, `restore_context` recovers `turn_index` and pending tool names from SQLite without rereading the file.
+- **Append-only JSONL cursors**: `Codex`, `ClaudeCode`, and `Pi` opt into `supports_append()`. `read_complete_lines` advances `next_offset` only past complete newline-terminated lines, preserving torn UTF-8 tails for the next pass. On append, `restore_context` recovers `turn_index` and pending tool names from SQLite. Only the Claude Code adapter reads the earlier part of the file again, to find usage it already counted for the same messages.
 
 ### Parser Budgets, Regular-File Imports, and Timestamps
 
