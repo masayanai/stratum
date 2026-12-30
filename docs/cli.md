@@ -129,7 +129,7 @@ The `list`, `projects`, and `stats` commands accept the full selection filter. `
 | Option | Accepted values and behavior |
 | --- | --- |
 | `--query <QUERY>` | Search session metadata and event bodies. Available on `list`, `projects`, and `stats`. |
-| `--harness <LIST>` | Repeat the option or use commas. Canonical values: `codex`, `claude_code`, `opencode`, `pi`, `mini_swe_agent`, `deepseek_harness`, `hf_dataset`. `--harnesses` is an alias. |
+| `--harness <LIST>` | Repeat the option or use commas. Canonical values: `codex`, `claude_code`, `opencode`, `pi`, `mini_swe_agent`, `deepseek_harness`, `grok`, `hf_dataset`. `--harnesses` is an alias. |
 | `--source-kind <KIND>` | `local` or `imported`. |
 | `--dataset-name <NAME>` | Exact dataset-name match. |
 | `--model <MODEL>` | Exact model-string match. |

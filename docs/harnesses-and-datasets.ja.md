@@ -2,7 +2,7 @@
 
 [English](harnesses-and-datasets.md) | **日本語**
 
-Stratum は macOS、Windows、Linux 上で 6 種類の AI コーディングエージェントハーネスのローカルログを自動検出し、Hugging Face 互換の軌跡データセットをインポートおよびエクスポートする。すべてのアダプタは検出段階でシンボリックリンクと認証情報ファイルを除外し、SQLite 索引やエクスポートファイルへ書き出す前に機密情報を伏字化する。
+Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエージェントハーネスのローカルログを自動検出し、Hugging Face 互換の軌跡データセットをインポートおよびエクスポートする。すべてのアダプタは検出段階でシンボリックリンクと認証情報ファイルを除外し、SQLite 索引やエクスポートファイルへ書き出す前に機密情報を伏字化する。
 
 ## ホームディレクトリとデータディレクトリの解決規則
 
@@ -28,6 +28,7 @@ Stratum は macOS、Windows、Linux 上で 6 種類の AI コーディングエ�
 | **Pi Coding Agent** | `pi:` | `~/.pi/agent/sessions/**/*.jsonl` | `%USERPROFILE%\.pi\agent\sessions\**\*.jsonl` | 追記型 v3 JSONL |
 | **mini-swe-agent** | `mini_swe_agent:` | `$XDG_DATA_HOME/mini-swe-agent/**/*.traj.json`<br>`~/.local/share/mini-swe-agent/**/*.traj.json`<br>`~/.mini-swe-agent/**/*.traj.json` | `%LOCALAPPDATA%\mini-swe-agent\**\*.traj.json`<br>`%APPDATA%\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.local\share\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.mini-swe-agent\**\*.traj.json` | スナップショット JSON |
 | **DeepSeek Harness** | `dsh:` | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | `%USERPROFILE%\.dsh\sessions\**\session.v3.jsonl.zstd` | スナップショット Zstd v3 JSONL |
+| **Grok Build** | `grok:` | `~/.grok/sessions/<project>/<session>/updates.jsonl` | `%USERPROFILE%\.grok\sessions\<project>\<session>\updates.jsonl` | 追記専用 JSONL |
 
 初回スキャン（`discover_and_sync`）とライブ監視（`watch_roots`）は同一のディレクトリ集合を対象とする。
 
@@ -65,6 +66,12 @@ Stratum は macOS、Windows、Linux 上で 6 種類の AI コーディングエ�
    - Zstandard 圧縮された v3 JSONL（`session.v3.jsonl.zstd`）をストリーム復号する。複数行にまたがる JSON オブジェクト、改行を挟まない連結 Zstd フレーム、書き込み途中の不完全な末尾フレームを許容する。
    - `user/message`、`system/message`、`assistant/message`（`reasoning-chunks`、`text-chunks`、`tool-call-chunks`）、`tool/call`、`tool/result`、`session/title`、`model/selection`、`session/end`、`session/error`、承認および再試行の状態イベントを解析する。
    - 委譲ツールまたはその出力に明示的な `childSessionId` がある場合に限り `SubagentSpawn` エッジを生成し、`claude -p` や `codex exec` といった他ハーネスのシェル実行を DSH の子セッションと誤認しない。
+
+7. **Grok Build（`crates/stratum-adapters/src/grok.rs`）**
+   - 開くファイルは `updates.jsonl`、`summary.json`、`subagents/<child>/meta.json` の 3 種類に限る。同じディレクトリにあるシステムプロンプト、プロンプト文脈、会話履歴、イベントログは開かず、`sessions/` の外にあるファイルも開かない。
+   - 保存するのは、ユーザー入力、思考、応答、ツール呼び出しとその最終結果、ターンの終了、圧縮の印だけである。フックの記録と未知の種類のレコードは破棄し、プロンプトの前に置かれた `<system-reminder>` ブロックも取り除く。
+   - `summary.json` からは作業ディレクトリ、モデル、タイトル、セッションの種類、ブランチ、作成時刻だけを、`meta.json` からは親子のセッション ID だけを取り出す。
+   - 16 MiB を超えるレコードは読み飛ばす。`~/.grok` より下のディレクトリにシンボリックリンクが含まれるパスは拒否する。
 
 ## Hugging Face データセットのインポートとエクスポート
 

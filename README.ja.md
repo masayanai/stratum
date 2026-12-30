@@ -8,7 +8,7 @@ Stratum は、AI コーディングエージェントの実行軌跡を推論過
 
 ## 対応ハーネスとデータセット
 
-Stratum は 6 種類のローカルハーネスからセッションログを自動検出し、変更を監視する。ローカルに保存した Hugging Face 互換データセットも取り込める。
+Stratum は 7 種類のローカルハーネスからセッションログを自動検出し、変更を監視する。ローカルに保存した Hugging Face 互換データセットも取り込める。
 
 | 取得元 | 自動検出パス | 形式と取り込み方式 |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ Stratum は 6 種類のローカルハーネスからセッションログを自
 | **Pi Coding Agent** | `~/.pi/agent/sessions/**/*.jsonl` | 追記型 v3 JSONL |
 | **mini-swe-agent** | `<data_dir>/mini-swe-agent/**/*.traj.json`、`~/.mini-swe-agent/**/*.traj.json` | v1 と v2 のスナップショット JSON |
 | **DeepSeek Harness** | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | Zstandard 圧縮 v3 JSONL |
+| **Grok Build** | `~/.grok/sessions/<project>/<session>/updates.jsonl` | 追記専用 JSONL |
 | **Hugging Face データセット** | ドラッグアンドドロップまたはパス指定（10 件の SWE サンプルを同梱） | `.jsonl`、`.json`、`.jsonl.gz`、`.json.gz`、`.jsonl.zst`、`.json.zst`、`.parquet` |
 
 `<data_dir>` は、macOS と Linux では絶対パスの `$XDG_DATA_HOME` と `~/.local/share` を指す。Windows ではこれらに加えて `%LOCALAPPDATA%` と `%APPDATA%` を参照する。ホームディレクトリは Unix では `$HOME`、Windows では `%USERPROFILE%`（未設定時は `%HOMEDRIVE%%HOMEPATH%`）から解決する。検出規則、対応スキーマ、機密情報の伏字化の詳細は [docs/harnesses-and-datasets.ja.md](docs/harnesses-and-datasets.ja.md) にまとめている。
@@ -27,7 +28,7 @@ Stratum は 6 種類のローカルハーネスからセッションログを自
 単一セッションの精査から複数セッションの傾向把握、AI エージェントからのローカルアクセスまでを一貫して行える。
 
 - **推論中心の軌跡ビュー**：仮想スクロール対応のエピソード表示、異常マーカー付きタイムラインスクラバー、ステップ絞り込み（すべて、推論、編集、シェル、サブエージェント、エラー）、連続した読み取りと検索の折りたたみ、実行中セッションの自動追従を備える。詳細パネルでは出力、差分、引数、生 JSON の全文を必要に応じて遅延読み込みする。
-- **サブエージェントとハーネス横断の系譜表示**：各ハーネス固有のサブエージェント起動、OpenCode と Pi のフォーク、シェル経由のヘッドレス CLI 実行（`codex exec`、`claude -p`、`opencode run`、`pi -p` または `--mode json`、`dsh --profile headless`。シェルスクリプトやラッパーコマンド経由も含む）を親子関係として結合する。親軌跡の中で子軌跡のステップを展開でき、推定リンクには一致度と根拠を表示する。
+- **サブエージェントとハーネス横断の系譜表示**：各ハーネス固有のサブエージェント起動、OpenCode と Pi のフォーク、シェル経由のヘッドレス CLI 実行（`codex exec`、`claude -p`、`opencode run`、`pi -p` または `--mode json`、`dsh --profile headless`、`grok -p` または `--prompt-file`。シェルスクリプトやラッパーコマンド経由も含む）を親子関係として結合する。親軌跡の中で子軌跡のステップを展開でき、推定リンクには一致度と根拠を表示する。
 - **プロジェクトによる絞り込み**：Unix パス、Windows ドライブパス、UNC パスを正規化した作業ディレクトリ単位でセッションを集計し、件数、エラー件数、フォルダ未設定の区分をサイドバーに表示する。
 - **コホート分析とクラスタリング**：一致した全セッションを対象にモデル分布、評価報酬、合格率を集計する。直近 1,000 件の事前計算済みプロファイルを用いて、64 置換の MinHash と最大 96 語の疎 TF-IDF コサイン類似度に基づく PAM メドイドクラスタリング、7 段階の認知フェーズ集計、ツール別エラー数、5 種類の行動異常検出を実行する。
 - **日本語と英語の切り替えと外観テーマ**：システム言語に応じた自動判定と画面上の言語切替（`EN` と `日本語`）を提供する。外観はライト、ダーク、自動（システム設定に追従）の 3 種を切り替えられ、ネイティブウィンドウ枠にも反映する。
@@ -59,7 +60,7 @@ Stratum は **macOS**（`.app`、`.dmg`）、**Windows 10 と 11**（`.exe`、MS
 | **Windows** | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` |
 | **Linux** | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3`（未設定時は `~/.local/share/io.github.masayanai.stratum/stratum.sqlite3`） |
 
-起動時に古いバージョンの索引を検出すると、スキーマ `user_version = 8` へインプレース移行する。スキーマ v5 でトライグラム検索を導入した。スキーマ v6 では、旧形式の Hugging Face インポートを伏字化し、安全でない識別子を安定した v2 擬似識別子へ書き換える一度きりのクリーンアップを追加した。この処理は中断後に再開でき、完了するまで読み取りと CLI RPC を待たせる。スキーマ v7 と v8 はエージェント同士の起動関係を保存し、ローカルログを一度だけ読み直す。
+起動時に古いバージョンの索引を検出すると、スキーマ `user_version = 9` へインプレース移行する。スキーマ v5 でトライグラム検索を導入した。スキーマ v6 では、旧形式の Hugging Face インポートを伏字化し、安全でない識別子を安定した v2 擬似識別子へ書き換える一度きりのクリーンアップを追加した。この処理は中断後に再開でき、完了するまで読み取りと CLI RPC を待たせる。スキーマ v7 から v9 はエージェント同士の起動関係を保存し、ローカルログを一度だけ読み直す。
 
 デスクトップは SQLite を開く前にアプリケーションディレクトリと索引を保護する。Unix ではディレクトリを `0700` とし、索引、ロック、ジャーナル、WAL の各ファイルが `0600` の通常ファイルでハードリンクを持たないことを要求する。Windows では現在のユーザーの LocalAppData ACL を検査する。デスクトップの存続中は単一インスタンスロックを保持する。索引にはプロンプト、ツール出力、インポート済みデータが含まれるため、機密情報を含むローカルデータとして取り扱う必要がある。
 
@@ -191,4 +192,4 @@ Stratum は **GNU Affero General Public License v3.0**（`AGPL-3.0-only`）の�
 
 ## 商標について
 
-Stratum は独立したオープンソースプロジェクトである。Stratum は OpenAI、Anthropic、Anomaly/OpenCode、Earendil Works、Princeton/SWE-agent、DeepSeek、Hugging Face のいずれとも提携しておらず、これらの組織による承認や後援も受けていない。画面上に表示される製品名、ロゴ、ブランドは、それぞれの権利者に帰属する。これらの名称と標章は、対応する軌跡形式およびハーネスを識別する目的でのみ使用している。
+Stratum は独立したオープンソースプロジェクトである。Stratum は OpenAI、Anthropic、Anomaly/OpenCode、Earendil Works、Princeton/SWE-agent、DeepSeek、xAI、Hugging Face のいずれとも提携しておらず、これらの組織による承認や後援も受けていない。画面上に表示される製品名、ロゴ、ブランドは、それぞれの権利者に帰属する。これらの名称と標章は、対応する軌跡形式およびハーネスを識別する目的でのみ使用している。

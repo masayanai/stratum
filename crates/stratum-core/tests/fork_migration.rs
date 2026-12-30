@@ -17,6 +17,7 @@ const TRIGRAM: &str = include_str!("../src/v5.sql");
 const CLEANUP: &str = include_str!("../src/v6.sql");
 const COUNTS: &str = include_str!("../src/v7.sql");
 const LAUNCHERS: &str = include_str!("../src/v8.sql");
+const GROK: &str = include_str!("../src/v9.sql");
 
 /// An index as an older version left it, with one session whose log is gone.
 fn seed(path: &Path, steps: &[&str], version: i64) -> Result<Connection> {
@@ -63,7 +64,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
 }
 
 #[test]
-fn every_layout_of_versions_4_to_8_reaches_the_same_schema() -> Result<()> {
+fn every_layout_of_versions_4_to_9_reaches_the_same_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(Store::open(&fresh)?);
@@ -72,7 +73,7 @@ fn every_layout_of_versions_4_to_8_reaches_the_same_schema() -> Result<()> {
     let version = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     };
-    assert_eq!(version(&fresh)?, 8);
+    assert_eq!(version(&fresh)?, 9);
 
     for (name, steps, number) in [
         ("v4", &[][..], 4),
@@ -82,6 +83,9 @@ fn every_layout_of_versions_4_to_8_reaches_the_same_schema() -> Result<()> {
         ("fork-v6", &[COUNTS, LAUNCHERS][..], 6),
         ("v7", &[TRIGRAM, CLEANUP, COUNTS][..], 7),
         ("v8", &[TRIGRAM, CLEANUP, COUNTS, LAUNCHERS][..], 8),
+        ("v9", &[TRIGRAM, CLEANUP, COUNTS, LAUNCHERS, GROK][..], 9),
+        // Builds of an unmerged pull request put Grok at v8, without the v5 and v6 steps.
+        ("grok-preview", &[COUNTS, LAUNCHERS, GROK][..], 8),
     ] {
         let path = dir.path().join(format!("{name}.db"));
         drop(seed(&path, steps, number)?);
@@ -89,7 +93,7 @@ fn every_layout_of_versions_4_to_8_reaches_the_same_schema() -> Result<()> {
         for _ in 0..2 {
             let store = Store::open(&path)?;
             let db = Connection::open(&path)?;
-            assert_eq!(version(&db)?, 8, "{name}");
+            assert_eq!(version(&db)?, 9, "{name}");
             assert_eq!(schema(&db)?, expected, "{name}");
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;

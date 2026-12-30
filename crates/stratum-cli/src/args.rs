@@ -157,7 +157,7 @@ fn wire<T: DeserializeOwned>(value: &str) -> Result<T, String> {
 
 #[derive(Args)]
 pub struct Filters {
-    /// Repeat or comma-separate codex, claude_code, opencode, pi, mini_swe_agent, deepseek_harness, hf_dataset
+    /// Repeat or comma-separate codex, claude_code, opencode, pi, mini_swe_agent, deepseek_harness, grok, hf_dataset
     #[arg(long = "harness", visible_alias = "harnesses", value_delimiter = ',', value_parser = wire::<HarnessKind>)]
     harnesses: Vec<HarnessKind>,
     /// local or imported
