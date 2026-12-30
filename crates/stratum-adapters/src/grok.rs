@@ -5,11 +5,14 @@
 //! `subagents/<child ID>/meta.json` are ever opened, and only the record types
 //! and fields named here are kept.
 use super::*;
+use std::borrow::Cow;
 
 pub struct Grok(pub PathBuf);
 
 /// The longest record seen in practice is well below 1 MiB.
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
+/// `summary.json` and `meta.json` hold about 1 KiB.
+const MAX_DETAILS: u64 = 1024 * 1024;
 
 impl HarnessAdapter for Grok {
     fn harness(&self) -> HarnessKind {
@@ -98,6 +101,12 @@ impl Grok {
     fn refuse_links(&self, path: &Path) -> Result<()> {
         ensure!(!redact::is_sensitive(path), "refusing credential file");
         let below = path.strip_prefix(&self.0)?;
+        ensure!(
+            below
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "refusing a path that leaves its folder"
+        );
         let mut at = self.0.clone();
         for part in std::iter::once(Path::new("")).chain(below.iter().map(Path::new)) {
             if !part.as_os_str().is_empty() {
@@ -115,7 +124,13 @@ impl Grok {
     /// remotes or a subagent's prompt, is dropped here.
     fn fields<const N: usize>(&self, path: &Path, names: [&str; N]) -> Option<[Value; N]> {
         self.refuse_links(path).ok()?;
-        let mut file = util::read_json(path).ok()?;
+        let mut bytes = vec![];
+        let file = File::open(path).ok()?;
+        file.take(MAX_DETAILS + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_DETAILS {
+            return None;
+        }
+        let mut file: Value = serde_json::from_slice(&bytes).ok()?;
         Some(names.map(|name| file.get_mut(name).map(Value::take).unwrap_or_default()))
     }
 
@@ -331,9 +346,9 @@ fn outcome(session: &mut ParsedSession, update: &Value, failed: bool) -> EventKi
             }
         }
     }
-    let mut output = parts.join("\n");
+    let mut output = joined(&parts);
     if output.trim().is_empty() {
-        output = shown(raw);
+        output = joined(&shown(raw));
     }
     // Both kinds of result name the session of the subagent that was started.
     if matches!(raw["type"].as_str(), Some("Text" | "SubagentCompleted")) {
@@ -368,14 +383,29 @@ fn outcome(session: &mut ParsedSession, update: &Value, failed: bool) -> EventKi
     )
 }
 
+/// Text next to JSON would hide the JSON and its secret keys from the masking, so
+/// JSON is masked before it is joined. Other secrets can continue in the next part.
+fn joined(parts: &[&str]) -> String {
+    let mut output: Vec<Cow<str>> = Vec::new();
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        let json = part.trim_start().starts_with(['{', '['])
+            // The masking replaces JSON that would take too much memory.
+            && (!hf_dataset::fits_json_budget(part.as_bytes())
+                || serde_json::from_str::<Value>(part).is_ok());
+        output.push(if json {
+            redact::text(part).into()
+        } else {
+            (*part).into()
+        });
+    }
+    output.join("\n")
+}
+
 /// What a structured result shows the model. Each tool nests it differently.
-fn shown(value: &Value) -> String {
+fn shown(value: &Value) -> Vec<&str> {
     match value {
-        Value::String(text) => text.clone(),
-        Value::Array(items) => {
-            let parts: Vec<_> = items.iter().map(shown).filter(|s| !s.is_empty()).collect();
-            parts.join("\n")
-        }
+        Value::String(text) => vec![text],
+        Value::Array(items) => items.iter().flat_map(shown).collect(),
         Value::Object(fields) => [
             "output_for_prompt",
             "tool_output_for_prompt_concise",
@@ -390,15 +420,15 @@ fn shown(value: &Value) -> String {
         .iter()
         .filter_map(|key| fields.get(*key)?.as_str())
         .find(|text| !text.is_empty())
-        .map(str::to_owned)
+        .map(|text| vec![text])
         .unwrap_or_else(|| {
             let nested = fields.values().filter(|v| v.is_object() || v.is_array());
             nested
                 .map(shown)
-                .find(|text| !text.is_empty())
+                .find(|parts| parts.iter().any(|text| !text.is_empty()))
                 .unwrap_or_default()
         }),
-        _ => String::new(),
+        _ => vec![],
     }
 }
 
@@ -660,6 +690,15 @@ mod tests {
                 "content": [{"type": "diff", "oldText": url,
                     "newText": "{\"sessionCookie\":\"hidden\",\"sessionCookie\":\"\"}\n{\"ok\":true}"}],
                 "rawOutput": {"message": key}}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "w", "status": "completed",
+                "content": [{"content": {"text": "{\"sessionCookie\":\"hidden\"}"}},
+                    {"content": {"text": "Done"}}]}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "w", "status": "completed",
+                "rawOutput": ["{\"sessionCookie\":\"hidden\"}", "Done"]}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "w", "status": "completed",
+                "rawOutput": ["-----BEGIN PRIVATE KEY-----\n", ["hidden\n-----END PRIVATE KEY-----"]]}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "w", "status": "completed",
+                "rawOutput": ["password=\"hidden", "hidden\""]}),
             text("agent_message_chunk", &format!("Done with {url}")),
         ] {
             log += &row(ID, 1_767_323_046, update);
@@ -672,7 +711,7 @@ mod tests {
             .to_string(),
         )?;
         let batch = Grok(dir.path().into()).parse(&path, 0, &[])?;
-        assert_eq!(batch.sessions[0].events.len(), 7);
+        assert_eq!(batch.sessions[0].events.len(), 11);
         assert!(!format!("{batch:?}").contains("hidden"), "{batch:?}");
         assert!(
             format!("{batch:?}").contains("+{\\\"ok\\\":true}"),
@@ -683,6 +722,12 @@ mod tests {
             assert!(other.is_file());
             assert!(Grok(dir.path().into()).parse(&other, 0, &[]).is_err());
         }
+        let outside = dir.path().join("x/updates.jsonl");
+        fs::create_dir_all(outside.parent().unwrap())?;
+        fs::copy(&path, &outside)?;
+        let around = dir.path().join("sessions/../x/updates.jsonl");
+        assert!(around.is_file());
+        assert!(Grok(dir.path().into()).parse(&around, 0, &[]).is_err());
         Ok(())
     }
 
@@ -728,6 +773,8 @@ mod tests {
         let mut log = String::from("[]\n1\n{\"params\":[]}\n{\"params\":{\"update\":[]}}\n");
         for update in [
             json!({"sessionUpdate": "tool_call", "rawInput": []}),
+            // Skipped: small on disk, but large once decoded.
+            json!({"sessionUpdate": "tool_call", "rawInput": vec![0; 2_100_000]}),
             json!({"sessionUpdate": "tool_call_update", "status": "completed", "content": {}}),
             text("user_message_chunk", "one"),
             usage(u64::MAX),
@@ -736,9 +783,11 @@ mod tests {
             log += &row(ID, 1_767_323_046, update);
         }
         let path = session(dir.path(), "p", ID, &log)?;
-        for summary in ["[]", "1", "{", r#"{"info":[]}"#] {
+        let padded = format!(r#"{{"info":{{"cwd":"/x"}}{}}}"#, " ".repeat(1 << 20));
+        for summary in ["[]", "1", "{", r#"{"info":[]}"#, &padded] {
             fs::write(path.with_file_name("summary.json"), summary)?;
             let batch = Grok(dir.path().into()).parse(&path, 0, &[])?;
+            assert_eq!(batch.sessions[0].summary.cwd, None);
             assert_eq!(batch.sessions[0].events.len(), 3);
             assert_eq!(batch.sessions[0].summary.token_usage.input_tokens, u64::MAX);
         }

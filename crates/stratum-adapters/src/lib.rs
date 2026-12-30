@@ -96,6 +96,10 @@ fn read_log(
 ) -> Result<ParseBatch> {
     let mut session = previous.first().cloned().map(ParsedSession::new);
     let next_offset = read_complete_lines(path, offset, limit, |_, line| {
+        // Where records have a length limit, their decoded size has one too.
+        if limit != u64::MAX && !hf_dataset::fits_json_budget(line) {
+            return Ok(());
+        }
         // A corrupt line must not stall the live cursor or expose its contents in errors.
         if let Ok(row) = serde_json::from_slice(line) {
             record(&mut session, row);
