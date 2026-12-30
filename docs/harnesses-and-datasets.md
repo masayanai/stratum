@@ -43,6 +43,7 @@ Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`
    - Allowlists only `user`, `assistant`, `fork-context-ref`, and `custom-title` rows; request blobs, routing credentials, session-owner rows, and attachments are never indexed.
    - For UUID-named transcripts, skips copied-history lines whose `sessionId` does not match the filename so resumed or forked logs never overwrite the original session.
    - Links subagents via `agentId`, `parentSessionId`, `toolUseResult.agentId`, and `fork-context-ref` (`parentLastUuid` matched to the spawning `Agent`/`Task` message UUID).
+   - Counts input, output and cached tokens once per message ID. Claude logs one row per content block, and each repeats the usage of the whole message. Copied rows that carry another session's ID are skipped. A message that is in the logs of several sessions counts once in each.
 
 3. **OpenCode (`crates/stratum-adapters/src/opencode.rs`)**
    - Opens `opencode.db` read-only with `PRAGMA query_only = ON`, a 4 MiB page cache, and `mmap_size = 0`, pinning one WAL snapshot per sync.
