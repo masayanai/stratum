@@ -60,6 +60,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `search` (FTS5) | `trigram remove_diacritics 1` full-text index over normalized bodies, including full stored text beyond event previews. Positive `rowid` values correspond to `events.pk`; negative `rowid` values (`-sessions.pk`) index session metadata (`id`, `title`, `cwd`, `model`, `dataset_name`). `AFTER DELETE` triggers clean up entries automatically. Terms with fewer than three tokenizer-significant characters use `instr` substring predicates instead of FTS. |
 | `session_analytics` | Precomputed `profile` (`SessionProfile`) and `insights` (`TrajectoryInsights`) keyed by `sessions(pk)`, with partial index `pending_profiles` (`WHERE profile IS NULL`) for incremental migration backfill. |
 | `database_cursors` | Per-session `(updated_ms, fingerprint)` revision cursors keyed by `sessions(pk)` for incremental SQLite sources (`opencode.db`). |
+| `masking` | Which revisions of the masking rules this index was opened with (`revision`). When the rules cover more, all local logs are reread once, whatever the schema version. Rows whose log no longer exists keep their old text. |
 | `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
 
 ### In-Place Migrations (v0 to v8)
@@ -75,7 +76,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 7. **v6 -> v7**: Adds `invocations.continues` and `invocations.uncounted`, and rereads all local logs once on the next sync, because the rules for what counts as a spawn changed. Sessions whose log files no longer exist keep their old rows.
 8. **v7 -> v8**: Adds the `launchers` table and `invocations.wrapped`, `projects`, `task` and `pending`, and rereads all local logs once more. An index that skips v7 is still reread only once.
 
-Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, keeps its launch data, and is not reread if it already had both fork steps.
+Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, and keeps its launch data.
 
 After the schema transaction commits, cleanup resumes in transactions of up to 16 sessions. Each rewrite loads the complete session, remaps old lineage keys, redacts summaries, events, lazy payloads and raw JSON, restores clipped text before scrubbing, then rebuilds bounded previews, FTS rows and cached analytics under the reserved v2 identity. Incoming and outgoing lineage references move with renamed IDs. Readers are refused until the queue is empty, so interrupted upgrades resume without exposing partially cleaned legacy data.
 

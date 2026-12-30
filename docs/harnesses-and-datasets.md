@@ -196,7 +196,7 @@ All redaction logic lives in `crates/stratum-adapters/src/redact.rs` and runs be
   - Objects with `"type": "api-request-blob"` have `"message"` removed.
   - Keys starting with `session_owner.` or matching `api_request_route.credential`, `api_request_blob.message`, `credential`, `credentialid`/`credential_id`, `authorization`, `signature`, or the secret regex are removed.
 - **Masked values (`[REDACTED]`)**:
-  - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `password`, `passwd`, `private_key`, or ending with `_api_key`, `_token`, `_password`, `_secret`, `_secret_access_key` are replaced with `"[REDACTED]"`.
+  - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `password`, `passwd`, `private_key`, or ending with `_api_key`, `_token`, `_password`, `_secret`, `_secret_access_key`, `cookie`, `cookies` are replaced with `"[REDACTED]"`.
 - **Nested JSON strings**: String values beginning with `{`, `[`, or `"` (such as stringified tool arguments) are parsed, sanitized recursively, and re-serialized so escaped secrets inside JSON strings are masked cleanly without breaking JSON syntax. Nested decoding obeys the depth and per-string structural budgets in the limits table; a string that exceeds either boundary becomes `[REDACTED]` rather than being decoded without a bound.
 
 ### Inline Text Redaction (`redact::text`)
@@ -205,7 +205,9 @@ The compiled regex (`SECRETS`) masks the following patterns while preserving ass
 
 - Environment/config assignments and CLI flags: `<prefix>_api_key`, `token` (`access_`/`refresh_`/`auth_`/`private_`), `password`/`passwd`, `secret`/`secret_key`/`secret_access_key`, `credential`/`credential_id`, `authorization` followed by `:` or `=`, and `--api-key`, `--password`, `--token`, `--secret`.
 - `Bearer <token>` headers.
-- Common token prefixes: `sk-`, `rk-`, `key-`, `glpat-`, `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA[A-Z0-9]{16}`, `AIza...`, and three-segment JWTs (`eyJ...`).
+- Cookies: every pair of a `Cookie` or `Set-Cookie` header, values assigned to names ending in `cookie`, the values of `--cookie` and of curl's `-b name=value`, and recorded headers with `"name": "Cookie"`.
+- Credentials in URLs: `user:password@` for any scheme, and `token@` for `http` and `https`. The scheme and host are kept.
+- Common token prefixes: `xai-`, `sk-`, `rk-`, `key-`, `glpat-`, `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA[A-Z0-9]{16}`, `AIza...`, and three-segment JWTs (`eyJ...`).
 - Multi-line PEM blocks (`-----BEGIN ... PRIVATE KEY-----` through `-----END ... PRIVATE KEY-----`).
 
 ### Export Home-Path Scrubbing (`redact::export`)

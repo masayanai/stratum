@@ -205,7 +205,7 @@ Tauri IPC と CLI ブリッジは同じエクスポート処理を使う。既�
   - `"type": "api-request-blob"` のオブジェクトからは `"message"` を削除する。
   - `session_owner.` で始まるキー、`api_request_route.credential`、`api_request_blob.message`、`credential`、`credentialid`、`credential_id`、`authorization`、`signature`、および機密情報正規表現に一致するキーを削除する。
 - **`[REDACTED]` へ置換するキー**：
-  - `apikey`、`api_key`、`token`、`authtoken`、`accesstoken`、`refreshtoken`、`secret`、`secret_key`、`secretkey`、`clientsecret`、`password`、`passwd`、`private_key`、および `_api_key`、`_token`、`_password`、`_secret`、`_secret_access_key` で終わるキーの値を `"[REDACTED]"` へ置換する。
+  - `apikey`、`api_key`、`token`、`authtoken`、`accesstoken`、`refreshtoken`、`secret`、`secret_key`、`secretkey`、`clientsecret`、`password`、`passwd`、`private_key`、および `_api_key`、`_token`、`_password`、`_secret`、`_secret_access_key`、`cookie`、`cookies` で終わるキーの値を `"[REDACTED]"` へ置換する。
 - **文字列内に埋め込まれた JSON**：`{`、`[`、`"` で始まる文字列値（JSON 文字列化されたツール引数など）は一度デコードして再帰的にサニタイズしてから再シリアライズするため、JSON 構文を壊さずに内側の機密値を伏字化できる。入れ子のデコードには、上限表の深さと文字列ごとの構造上限を適用する。どちらかを超える文字列は、上限なしでデコードせずに `[REDACTED]` へ置き換える。
 
 ### 平文テキストの伏字化
@@ -214,7 +214,9 @@ Tauri IPC と CLI ブリッジは同じエクスポート処理を使う。既�
 
 - 設定代入と CLI オプション：`<prefix>_api_key`、`token`（`access_`、`refresh_`、`auth_`、`private_` 付きを含む）、`password`、`passwd`、`secret`、`secret_key`、`secret_access_key`、`credential`、`credential_id`、`authorization` に続く `:` または `=` の値、および `--api-key`、`--password`、`--token`、`--secret` の引数。
 - `Bearer <token>` 形式の認証ヘッダ。
-- 主要サービスのトークン接頭辞：`sk-`、`rk-`、`key-`、`glpat-`、`hf_`、`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、`github_pat_`、`xox[baprs]-`、`AKIA[A-Z0-9]{16}`、`AIza...`、および 3 セグメント JWT（`eyJ...`）。
+- Cookie：`Cookie` と `Set-Cookie` ヘッダのすべての組、`cookie` で終わる名前への代入値、`--cookie` と curl の `-b name=value` の値、および `"name": "Cookie"` と記録されたヘッダの値。
+- URL 内の認証情報：すべてのスキームの `user:password@` と、`http` および `https` の `token@`。スキームとホストは残す。
+- 主要サービスのトークン接頭辞：`xai-`、`sk-`、`rk-`、`key-`、`glpat-`、`hf_`、`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、`github_pat_`、`xox[baprs]-`、`AKIA[A-Z0-9]{16}`、`AIza...`、および 3 セグメント JWT（`eyJ...`）。
 - 複数行の PEM 秘密鍵ブロック（`-----BEGIN ... PRIVATE KEY-----` から `-----END ... PRIVATE KEY-----`）。
 
 ### エクスポート時のホームパス伏字化

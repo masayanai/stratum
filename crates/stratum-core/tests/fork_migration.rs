@@ -30,6 +30,7 @@ fn seed(path: &Path, steps: &[&str], version: i64) -> Result<Connection> {
     for sql in TO_V4.iter().chain(steps) {
         db.execute_batch(sql)?;
     }
+    db.execute_batch("DROP TABLE masking;")?;
     db.pragma_update(None, "user_version", version)?;
     let summary = SessionSummary::new(HarnessKind::Codex, "old", "/gone/old.jsonl");
     db.execute(
@@ -96,12 +97,11 @@ fn every_layout_of_versions_4_to_8_reaches_the_same_schema() -> Result<()> {
             assert_eq!(hits.len(), 1, "{name}");
             let one = |sql: &str| -> Result<i64> { Ok(db.query_row(sql, [], |r| r.get(0))?) };
             assert_eq!(one("SELECT count(*) FROM invocations")?, 1, "{name}");
-            // Logs are reread only if the index lacked one of the fork's steps.
-            let complete = steps.contains(&LAUNCHERS);
-            let stamp = if complete { 1234 } else { -1 };
-            assert_eq!(one("SELECT modified_ns FROM sources")?, stamp, "{name}");
+            // Every older index is reread, but known scripts stay until then.
+            assert_eq!(one("SELECT modified_ns FROM sources")?, -1, "{name}");
             let scripts = one("SELECT count(*) FROM launchers")?;
-            assert_eq!(scripts, i64::from(complete), "{name}");
+            let kept = steps.contains(&LAUNCHERS);
+            assert_eq!(scripts, i64::from(kept), "{name}");
         }
     }
     Ok(())

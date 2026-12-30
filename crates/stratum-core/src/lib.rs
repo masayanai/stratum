@@ -58,6 +58,10 @@ fn configure(db: &Connection, reader: bool) -> Result<()> {
 /// Upstream Stratum defined v5 and v6. This fork's own v5 and v6 became v7 and v8.
 const SCHEMA_VERSION: i64 = 8;
 
+/// Raise this when `redact` learns to mask more, so that every index rereads the
+/// local logs once. The masking rules are not part of the schema.
+const MASKING_REVISION: i64 = 1;
+
 fn supported_version(db: &Connection) -> Result<i64> {
     let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     anyhow::ensure!(
@@ -172,6 +176,18 @@ impl Store {
         // Each step sets its own number, but the last one to run may not be v8.
         if supported_version(&tx)? != SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        if tx.execute(
+            "INSERT OR IGNORE INTO masking(revision) VALUES(?)",
+            [MASKING_REVISION],
+        )? > 0
+        {
+            // Rows stored under older rules can hold credentials. Clearing the
+            // file identity prevents the next scan from treating logs as appends.
+            tx.execute_batch(
+                "UPDATE sources SET modified_ns=-1, file_id=0 WHERE path IN (
+                    SELECT source_path FROM sessions WHERE source_kind='local');",
+            )?;
         }
         if version < 4 {
             // Resolution needs the current schema, so it follows every migration.
@@ -415,6 +431,34 @@ fn reader_and_writer_allow_five_seconds_for_contention() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn index_and_its_directory_are_private_to_their_owner() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("app");
+    let path = directory.join("stratum.sqlite3");
+    let files = ["", "-wal", "-shm", ".lock"].map(|end| format!("{}{end}", path.display()));
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+    // The first round creates everything. The second finds an index from a
+    // version that left the modes to the umask.
+    for _ in 0..2 {
+        let _lock = lock_index(&path)?;
+        let store = Store::open(&path)?;
+        assert_eq!(mode(&directory)?, 0o700);
+        for file in &files {
+            assert_eq!(mode(Path::new(file))?, 0o600, "{file}");
+        }
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        for file in &files {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+        }
+        drop(store);
+    }
+    Ok(())
+}
+
 #[test]
 fn migrates_populated_v0_in_place() -> Result<()> {
     use stratum_types::*;
@@ -557,6 +601,53 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
             assert!(count < 9, "{}", log.display());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn indexes_masked_under_older_rules_are_masked_again() -> Result<()> {
+    use stratum_adapters::codex::Codex;
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("rollout-main.jsonl");
+    let prompt = "https://me:hidden1@example.com xai-hidden2345 Cookie: sid=hidden3";
+    std::fs::write(
+        &log,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":"main"}}),
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"text":prompt}]}}),
+        ),
+    )?;
+    let adapter = Codex(dir.path().into());
+    let path = dir.path().join("index.sqlite");
+    let mut store = Store::open(&path)?;
+    store.sync_file(&adapter, &log, false)?;
+    let leaks = |store: &Store| -> Result<[bool; 3]> {
+        Ok(store.db.query_row(
+            "SELECT (SELECT count(*)>0 FROM events WHERE preview LIKE '%hidden%'),
+                (SELECT count(*)>0 FROM sessions WHERE summary LIKE '%hidden%'),
+                (SELECT count(*)>0 FROM search WHERE body LIKE '%hidden%')",
+            [],
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+        )?)
+    };
+    assert_eq!(leaks(&store)?, [false; 3]);
+    store.db.execute_batch(&format!(
+        "UPDATE events SET preview=json_set(preview,'$.content','{prompt}');
+         UPDATE sessions SET summary=json_set(summary,'$.title','{prompt}');
+         UPDATE search SET body='{prompt}';"
+    ))?;
+    // An index that already knows the current rules is left alone.
+    drop(store);
+    let mut store = Store::open(&path)?;
+    store.sync_file(&adapter, &log, false)?;
+    assert_eq!(leaks(&store)?, [true; 3]);
+    store.db.execute_batch("DROP TABLE masking;")?;
+    drop(store);
+    let mut store = Store::open(&path)?;
+    store.sync_file(&adapter, &log, false)?;
+    assert_eq!(leaks(&store)?, [false; 3]);
     Ok(())
 }
 
