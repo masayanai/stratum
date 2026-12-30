@@ -93,14 +93,19 @@ pub(crate) fn iso_timestamp(text: &str) -> Option<i64> {
 }
 
 pub(crate) fn content_text(value: Option<&Value>) -> String {
-    fn collect(value: &Value, output: &mut Vec<String>) {
+    fn collect(value: &Value, open_key: &mut bool, output: &mut Vec<String>) {
         match value {
-            Value::String(text) if !text.is_empty() => output.push(redact::text(text)),
-            Value::Array(items) => items.iter().for_each(|item| collect(item, output)),
+            Value::String(text) if !text.is_empty() => {
+                let rest = redact::rest_of_key(text, open_key);
+                output.push(redact::text(rest.as_deref().unwrap_or(text)));
+            }
+            Value::Array(items) => items
+                .iter()
+                .for_each(|item| collect(item, open_key, output)),
             Value::Object(object) => {
                 for key in ["text", "content", "output", "thinking", "message"] {
                     if let Some(value) = object.get(key) {
-                        collect(value, output);
+                        collect(value, open_key, output);
                         return;
                     }
                 }
@@ -110,7 +115,7 @@ pub(crate) fn content_text(value: Option<&Value>) -> String {
     }
     let mut parts = Vec::new();
     if let Some(value) = value {
-        collect(value, &mut parts);
+        collect(value, &mut false, &mut parts);
     }
     if parts.len() == 1 {
         parts.pop().unwrap()

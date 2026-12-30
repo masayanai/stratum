@@ -387,15 +387,17 @@ fn outcome(session: &mut ParsedSession, update: &Value, failed: bool) -> EventKi
 /// JSON is masked before it is joined. Other secrets can continue in the next part.
 fn joined(parts: &[&str]) -> String {
     let mut output: Vec<Cow<str>> = Vec::new();
+    let mut key = false;
     for part in parts.iter().filter(|part| !part.is_empty()) {
+        // JSON is masked on its own, so a private key has to be followed across it.
+        let part = redact::rest_of_key(part, &mut key).map_or(Cow::Borrowed(*part), Cow::Owned);
         let json = part.trim_start().starts_with(['{', '['])
             // The masking replaces JSON that would take too much memory.
             && (!hf_dataset::fits_json_budget(part.as_bytes())
-                || serde_json::from_str::<Value>(part).is_ok());
-        output.push(if json {
-            redact::text(part).into()
-        } else {
-            (*part).into()
+                || serde_json::from_str::<Value>(&part).is_ok());
+        output.push(match json || key {
+            true => redact::text(&part).into(),
+            false => part,
         });
     }
     output.join("\n")
@@ -699,6 +701,9 @@ mod tests {
                 "rawOutput": ["-----BEGIN PRIVATE KEY-----\n", ["hidden\n-----END PRIVATE KEY-----"]]}),
             json!({"sessionUpdate": "tool_call_update", "toolCallId": "w", "status": "completed",
                 "rawOutput": ["password=\"hidden", "hidden\""]}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "w", "status": "completed",
+                "rawOutput": ["{\"out\":\"-----BEGIN PRIVATE KEY-----\\nhidden\"}",
+                    "{\"out\":\"hidden\"}", "hidden\n-----END PRIVATE KEY-----\n", "Finished"]}),
             text("agent_message_chunk", &format!("Done with {url}")),
         ] {
             log += &row(ID, 1_767_323_046, update);
@@ -711,12 +716,13 @@ mod tests {
             .to_string(),
         )?;
         let batch = Grok(dir.path().into()).parse(&path, 0, &[])?;
-        assert_eq!(batch.sessions[0].events.len(), 11);
+        assert_eq!(batch.sessions[0].events.len(), 12);
         assert!(!format!("{batch:?}").contains("hidden"), "{batch:?}");
         assert!(
             format!("{batch:?}").contains("+{\\\"ok\\\":true}"),
             "{batch:?}"
         );
+        assert!(format!("{batch:?}").contains("Finished"), "{batch:?}");
         for name in ["chat_history.jsonl", "events.jsonl", "system_prompt.txt"] {
             let other = path.with_file_name(name);
             assert!(other.is_file());

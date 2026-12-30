@@ -60,7 +60,7 @@ const SCHEMA_VERSION: i64 = 9;
 
 /// Raise this when `redact` learns to mask more, so that every index rereads the
 /// local logs once. The masking rules are not part of the schema.
-const MASKING_REVISION: i64 = 1;
+const MASKING_REVISION: i64 = 2;
 
 fn supported_version(db: &Connection) -> Result<i64> {
     let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
