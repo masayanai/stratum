@@ -644,10 +644,19 @@ fn indexes_masked_under_older_rules_are_masked_again() -> Result<()> {
     store.sync_file(&adapter, &log, false)?;
     assert_eq!(leaks(&store)?, [true; 3]);
     store.db.execute_batch("DROP TABLE masking;")?;
+    let stamp = |store: &Store| -> Result<i64> {
+        Ok(store
+            .db
+            .query_row("SELECT modified_ns FROM sources", [], |r| r.get(0))?)
+    };
     drop(store);
     let mut store = Store::open(&path)?;
+    assert_eq!(stamp(&store)?, -1);
     store.sync_file(&adapter, &log, false)?;
     assert_eq!(leaks(&store)?, [false; 3]);
+    // The next start does not reread the log.
+    drop(store);
+    assert_ne!(stamp(&Store::open(&path)?)?, -1);
     Ok(())
 }
 

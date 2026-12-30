@@ -12,7 +12,7 @@ pub fn is_sensitive(path: &Path) -> bool {
     text.split("xai-")
         .skip(1)
         .any(|rest| rest.chars().take_while(char::is_ascii_alphanumeric).count() >= 40)
-        || contains_secret(&text.replace("xai-", ""))
+        || contains_secret(&text.replace("xai-", "-"))
         || text.split(['/', '\\']).any(|part| {
             let name = part.to_ascii_lowercase();
             [
@@ -83,14 +83,19 @@ static URLS: LazyLock<Regex> = LazyLock::new(|| {
 
 // The same, percent-encoded inside another URL. `%2F` ends the host.
 static ENCODED_URLS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(%3A%2F%2F)(?:[a-z0-9._~!$*+-]|%[013-9a-f][0-9a-f]|%2[0-9a-e])*(%40)").unwrap()
+    Regex::new(r"(?i)(%3A%2F%2F)(?:[a-z0-9._~!$*+'()-]|%[013-9a-f][0-9a-f]|%2[0-9a-e])*(%40)")
+        .unwrap()
 });
 
 // Many programs have a `-b` flag. For curl it can hold cookies.
 static CURL_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?x)(\s-b\s*)(?:"[^"=\r\n]+=(?:\\.|[^"\\\r\n])*"|'[^'=\r\n]+=[^'\r\n]*'
-        |[^\s"'=]+=(?:[^\s"']|"[^"\r\n]*"|'[^'\r\n]*')+)"#,
+        r#"(?xmR)(\s-b\s*)(?:
+        # More text can follow a closing quote directly, but not a new command. An
+        # unclosed quote ends with the line, or crafted text would be rescanned.
+        (?:"[^"=\r\n]+=(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'=\r\n]+=[^'\r\n]*(?:'|$))
+            (?:[^\s"';&|<>()`]|"(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'\r\n]*(?:'|$))*
+        |[^\s"'=]+=(?:[^\s"']|"(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'\r\n]*(?:'|$))+)"#,
     )
     .unwrap()
 });
@@ -453,6 +458,9 @@ mod tests {
             "/logs/xai-cache-sk-hidden1234/a.jsonl"
         )));
         assert!(is_sensitive(Path::new(
+            "/logs/rollout-fooxai-sk-hidden1234.jsonl"
+        )));
+        assert!(is_sensitive(Path::new(
             "/logs/xai-cache-AKIAABCDEFGHIJKLMNOP/a.jsonl"
         )));
     }
@@ -492,6 +500,10 @@ mod tests {
             (
                 "https://p.example/?u=https%3A%2F%2Fbot%3Ahidden%40git.example%2Fa",
                 "https://p.example/?u=https%3A%2F%2F[REDACTED]%40git.example%2Fa",
+            ),
+            (
+                "https://p.example/?u=https%3A%2F%2Fa%3Ahid(den)'s%40db.example",
+                "https://p.example/?u=https%3A%2F%2F[REDACTED]%40db.example",
             ),
             (
                 r#"psql \"postgres://a:hidden@h/d\" -c x"#,
@@ -570,6 +582,22 @@ mod tests {
             (
                 "curl -ba=hidden1 -b b='hidden 2' -b c=\"hidden 3\"hidden4 u",
                 "curl -b[REDACTED] -b [REDACTED] -b [REDACTED] u",
+            ),
+            (
+                "curl -b 'sid=hidden1;'theme=hidden2 -b \"a=hidden3;\"'b=hidden4' u",
+                "curl -b [REDACTED] -b [REDACTED] u",
+            ),
+            (
+                "curl -b 'sid=hidden1';echo ok && curl -b \"a=hidden2\"|wc",
+                "curl -b [REDACTED];echo ok && curl -b [REDACTED]|wc",
+            ),
+            (
+                r#"$(curl -b 'a=hidden1;'"b=hidden2\" hidden3") curl -b 'a=hidden4'>out"#,
+                "$(curl -b [REDACTED]) curl -b [REDACTED]>out",
+            ),
+            (
+                "curl -b 'a=hidden1\r\ncurl -b a=\"hidden2 \\\nok",
+                "curl -b [REDACTED]\r\ncurl -b [REDACTED]\nok",
             ),
             (
                 r#"curl -b "sid=\"hidden1\"; theme=hidden2" u"#,
