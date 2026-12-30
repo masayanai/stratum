@@ -157,14 +157,21 @@ impl Host {
             .bytes(10, self.blob(&context.0)?)
             .number(25, at);
         let prompt = self.blob(&prompt.0)?;
-        let usage = Record::default().number(1, 10).number(2, 3).number(3, 4).number(5, 2);
+        let usage = Record::default()
+            .number(1, 10)
+            .number(2, 3)
+            .number(3, 4)
+            .number(5, 2);
         let mut turn = Record::default()
             .bytes(1, prompt)
             .all(2, &std::mem::take(&mut self.steps))
             .bytes(1000, Record::default().bytes(3, usage.0).0)
             .bytes(1001, "hidden hook output");
         if let Some(state) = state {
-            let end = Record::default().number(2, state).number(3, at).number(4, at + 60_000);
+            let end = Record::default()
+                .number(2, state)
+                .number(3, at)
+                .number(4, at + 60_000);
             turn = turn.bytes(17, end.0);
         }
         let turn = self.blob(&Record::default().bytes(1, turn.0).0)?;
@@ -195,9 +202,15 @@ impl Host {
             "sessionManifest",
             json!({"sessionId": id, "latestRootBlobIdHex": root, "createdAtMs": START - 1000}),
         )?;
-        self.item("turnModel", json!({"modelId": "tiny", "parameters": [{"id": "hidden"}]}))?;
+        self.item(
+            "turnModel",
+            json!({"modelId": "tiny", "parameters": [{"id": "hidden"}]}),
+        )?;
         self.item("listingProjection", json!({"title": "Review the change"}))?;
-        self.item("checkpoints:1:ab", json!({"before": "hidden", "path": "/hidden"}))?;
+        self.item(
+            "checkpoints:1:ab",
+            json!({"before": "hidden", "path": "/hidden"}),
+        )?;
         self.db.execute(
             "INSERT INTO cursorDiskKV VALUES('backgroundReplay:event:1','hidden')",
             [],
@@ -229,7 +242,11 @@ fn complete(home: &Path) -> Result<Host> {
     let edit = json!({"path": "/work/a.rs", "old_string": "a", "new_string": "b"});
     host.tool(5, "StrReplace", edit, "", json!({"isError": true}))?;
     host.text(6, "Done")?;
-    host.turn(0, "<system-reminder>hidden</system-reminder>\nCheck it", Some(2))?;
+    host.turn(
+        0,
+        "<system-reminder>hidden</system-reminder>\nCheck it",
+        Some(2),
+    )?;
     host.save(ID, "/work/my%20app")?;
     Ok(host)
 }
@@ -250,9 +267,18 @@ fn reads_steps_in_order_with_times_results_and_usage() -> Result<()> {
     assert_eq!(s.id, format!("grok:{ID}"));
     assert_eq!(s.title, "Review the change");
     assert_eq!(s.cwd.as_deref(), Some("/work/my app"));
-    assert_eq!((s.model.as_deref(), s.provider.as_deref()), (Some("tiny"), Some("xai")));
-    assert_eq!((s.started_at_ms, s.ended_at_ms), (START - 1000, Some(START + 60_000)));
-    assert_eq!((s.status, s.tool_call_count, s.error_count), (SessionStatus::Completed, 3, 2));
+    assert_eq!(
+        (s.model.as_deref(), s.provider.as_deref()),
+        (Some("tiny"), Some("xai"))
+    );
+    assert_eq!(
+        (s.started_at_ms, s.ended_at_ms),
+        (START - 1000, Some(START + 60_000))
+    );
+    assert_eq!(
+        (s.status, s.tool_call_count, s.error_count),
+        (SessionStatus::Completed, 3, 2)
+    );
     let u = &s.token_usage;
     assert_eq!((u.input_tokens, u.output_tokens), (10, 3));
     assert_eq!((u.cached_tokens, u.reasoning_tokens), (4, 2));
@@ -337,7 +363,9 @@ fn waits_for_the_writer_and_leaves_no_trace_next_to_the_database() -> Result<()>
     // Unmerged changes: neither discovery nor a direct read may use the file.
     let before = listing(&path)?;
     let unmerged = path.with_extension("sqlite-wal");
-    assert!(before.iter().any(|(name, size, _)| *name == unmerged && *size > 0));
+    assert!(before
+        .iter()
+        .any(|(name, size, _)| *name == unmerged && *size > 0));
     assert!(adapter.discover()?.is_empty());
     assert!(store.sync_file(&adapter, &path, false).is_err());
     assert_eq!(listing(&path)?, before);
@@ -356,7 +384,9 @@ fn waits_for_the_writer_and_leaves_no_trace_next_to_the_database() -> Result<()>
     )?;
     assert!(adapter.discover()?.is_empty());
     let title = |store: &Store| -> Result<String> {
-        Ok(store.list_sessions(&SessionFilter::default())?.sessions[0].title.clone())
+        Ok(store.list_sessions(&SessionFilter::default())?.sessions[0]
+            .title
+            .clone())
     };
     assert_eq!(title(&store)?, "Review the change");
     db.close().map_err(|(_, err)| err)?;
@@ -385,7 +415,12 @@ fn refuses_every_other_file_and_broken_databases() -> Result<()> {
     ] {
         refused.push(host.join(name));
     }
-    for name in ["meta.json", "usage.json", "grok-system-prompt", "usage.json.lock"] {
+    for name in [
+        "meta.json",
+        "usage.json",
+        "grok-system-prompt",
+        "usage.json.lock",
+    ] {
         refused.push(dir.join(name));
     }
     let adapter = Grok(home.path().into());
@@ -430,7 +465,10 @@ fn refuses_symbolic_links() -> Result<()> {
         assert!(error.contains("symbolic link"), "{error}");
     }
     let linked = tempfile::tempdir()?;
-    std::os::unix::fs::symlink(real.path().join("agent-host"), linked.path().join("agent-host"))?;
+    std::os::unix::fs::symlink(
+        real.path().join("agent-host"),
+        linked.path().join("agent-host"),
+    )?;
     assert!(Grok(linked.path().into()).discover()?.is_empty());
     Ok(())
 }
@@ -443,7 +481,13 @@ fn hidden_records_and_secrets_never_reach_the_index() -> Result<()> {
     let args = json!({"command": format!("echo '{secrets}'"), "api_key": "hidden"});
     host.tool(7, "Shell", args, secrets, done("outputDigest"))?;
     let nested = json!({"api_key": "hidden", "note": secrets}).to_string();
-    host.tool(8, "Read", json!({"path": "/work/b"}), &nested, done("output"))?;
+    host.tool(
+        8,
+        "Read",
+        json!({"path": "/work/b"}),
+        &nested,
+        done("output"),
+    )?;
     host.thought(9, secrets)?;
     host.text(9, secrets)?;
     host.turn(7, &format!("visible {secrets}"), Some(2))?;
@@ -485,9 +529,15 @@ fn claude(home: &Path, name: &str, calls: &[(i64, &str, String)]) -> Result<Path
         let (h, m, s) = (time / 3600 % 24, time / 60 % 60, time % 60);
         let id = format!("call-{i}");
         for (role, block) in [
-            ("assistant", json!({"type": "tool_use", "id": id, "name": "Bash",
-                "input": {"command": command, "run_in_background": true}})),
-            ("user", json!({"type": "tool_result", "tool_use_id": id, "content": output})),
+            (
+                "assistant",
+                json!({"type": "tool_use", "id": id, "name": "Bash",
+                "input": {"command": command, "run_in_background": true}}),
+            ),
+            (
+                "user",
+                json!({"type": "tool_result", "tool_use_id": id, "content": output}),
+            ),
         ] {
             log += &json!({"type": role, "sessionId": name, "cwd": "/work/lead",
                 "timestamp": format!("2026-01-02T{h:02}:{m:02}:{s:02}Z"),
@@ -513,7 +563,11 @@ fn child(home: &Path) -> Result<PathBuf> {
 
 #[test]
 fn links_a_background_launch_once_a_later_call_prints_the_id() -> Result<()> {
-    let script = (-90, "cat > run.sh <<'EOF'\ngrok --prompt-file \"$1\"\nEOF", String::new());
+    let script = (
+        -90,
+        "cat > run.sh <<'EOF'\ngrok --prompt-file \"$1\"\nEOF",
+        String::new(),
+    );
     let started = "Command running in background with ID: b1".to_owned();
     let shown = format!("done\nsession_id: {ID}\n");
     let wrapped = (-3, "bash run.sh brief.md", started.clone());
@@ -521,7 +575,10 @@ fn links_a_background_launch_once_a_later_call_prints_the_id() -> Result<()> {
     let print = |text: &str| (300, "cat out.log", text.to_owned());
     let list = format!("session_id: {ID}\nsession_id: {OTHER}");
     for (calls, expected) in [
-        (vec![script.clone(), wrapped.clone(), print(&shown)], Some((1, 0.95))),
+        (
+            vec![script.clone(), wrapped.clone(), print(&shown)],
+            Some((1, 0.95)),
+        ),
         (vec![direct.clone(), print(&shown)], Some((0, 0.95))),
         // Without the ID, an unknown directory links nothing.
         (vec![script.clone(), wrapped.clone()], None),
@@ -530,13 +587,32 @@ fn links_a_background_launch_once_a_later_call_prints_the_id() -> Result<()> {
         (vec![direct.clone(), print(ID)], None),
         (vec![script.clone(), wrapped.clone(), print(&list)], None),
         // The ID alone is no evidence without a launch at that time.
-        (vec![script.clone(), (-80, wrapped.1, started.clone()), print(&shown)], None),
+        (
+            vec![
+                script.clone(),
+                (-80, wrapped.1, started.clone()),
+                print(&shown),
+            ],
+            None,
+        ),
         (vec![(-80, direct.1, started.clone()), print(&shown)], None),
         (vec![(-3, "make", started.clone()), print(&shown)], None),
         // Of two launches, the last one before the child started counts.
-        (vec![(-9, direct.1, started.clone()), direct.clone(), print(&shown)], Some((1, 0.95))),
         (
-            vec![script.clone(), (-9, wrapped.1, started.clone()), wrapped.clone(), print(&shown)],
+            vec![
+                (-9, direct.1, started.clone()),
+                direct.clone(),
+                print(&shown),
+            ],
+            Some((1, 0.95)),
+        ),
+        (
+            vec![
+                script.clone(),
+                (-9, wrapped.1, started.clone()),
+                wrapped.clone(),
+                print(&shown),
+            ],
             Some((2, 0.95)),
         ),
         // The launching call's own output still counts for more.

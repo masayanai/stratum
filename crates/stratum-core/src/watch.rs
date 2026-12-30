@@ -73,7 +73,9 @@ fn attach_roots(
 
 /// The session file that an event can have changed.
 fn changed_file(kind: &EventKind, mut path: PathBuf) -> Option<PathBuf> {
-    let log = path.extension().and_then(|ext| ext.to_str()?.strip_suffix("-wal"));
+    let log = path
+        .extension()
+        .and_then(|ext| ext.to_str()?.strip_suffix("-wal"));
     let database = log.map(str::to_owned);
     match kind {
         EventKind::Access(_) => return None,
@@ -199,7 +201,11 @@ fn database_log_events_name_the_database() {
         (removal, "a/session.sqlite-wal", Some("a/session.sqlite")),
         (removal, "a/session.sqlite", None),
         (removal, "a/opencode.db-wal", None),
-        (EventKind::Access(AccessKind::Any), "a/session.sqlite-wal", None),
+        (
+            EventKind::Access(AccessKind::Any),
+            "a/session.sqlite-wal",
+            None,
+        ),
     ] {
         let found = changed_file(&kind, path.into());
         assert_eq!(found, expected.map(PathBuf::from), "{kind:?} {path}");

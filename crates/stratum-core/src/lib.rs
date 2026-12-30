@@ -589,7 +589,8 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
          ALTER TABLE invocations DROP COLUMN uncounted;
          PRAGMA user_version = 6;";
     let to_v4 = "DROP TABLE hf_redactions; PRAGMA user_version = 4;";
-    let to_v8 = "DROP TABLE printed; ALTER TABLE launchers DROP COLUMN projects; PRAGMA user_version = 8;";
+    let to_v8 =
+        "DROP TABLE printed; ALTER TABLE launchers DROP COLUMN projects; PRAGMA user_version = 8;";
     for steps in [
         &[to_v8][..],
         &[to_v7],

@@ -200,9 +200,7 @@ fn read_turn(
                 push(session, time, EventKind::AssistantOutput { content });
             }
         } else if let Some(thought) = step.message(field::step::REASONING) {
-            let content = thought
-                .text(field::reasoning::CONTENT)
-                .unwrap_or_default();
+            let content = thought.text(field::reasoning::CONTENT).unwrap_or_default();
             if !content.trim().is_empty() {
                 let time = thought.time(field::reasoning::START);
                 let event = EventKind::Reasoning {
