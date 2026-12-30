@@ -1,5 +1,6 @@
 //! Shared trajectory model. IPC arguments use Tauri's camelCase, values use snake_case.
 mod analytics;
+pub mod bridge;
 mod ingest;
 mod ipc;
 mod paths;

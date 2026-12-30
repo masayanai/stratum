@@ -2,7 +2,7 @@
 
 **English** | [日本語](architecture.ja.md)
 
-Stratum separates trajectory data contracts, format adapters, behavioral analytics, SQLite indexing, and the desktop shell into five Rust crates plus a React/TypeScript frontend (`ui/`). All parsing, indexing, and SQLite queries execute off the UI thread via Tauri blocking workers, with read requests running against isolated read-only WAL snapshots.
+Stratum separates trajectory data contracts, format adapters, behavioral analytics, SQLite indexing, a command-line client, and the desktop shell into six Rust crates plus a React/TypeScript frontend (`ui/`). All parsing, indexing, and SQLite queries execute off the UI thread via Tauri blocking workers, with read requests running against isolated read-only WAL snapshots.
 
 ## Workspace Layout
 
@@ -12,8 +12,9 @@ stratum/
 │   ├── stratum-types/      # Shared trajectory model, IPC/analytics/ingest traits, path normalization, shell spawn parser
 │   ├── stratum-adapters/   # 6 local harness adapters, Hugging Face dataset import/export, secret redaction
 │   ├── stratum-analytics/  # Pure-Rust phases, anomalies, MinHash/TF-IDF similarity, PAM clustering, narrative digests
-│   └── stratum-core/       # SQLite WAL v6 store, FTS5 search, bounded parallel sync, live watcher, lineage resolver
-├── src-tauri/              # Tauri v2 desktop binary (10 async IPC commands, window & event wiring)
+│   ├── stratum-core/       # SQLite WAL v8 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
+│   └── stratum-cli/        # Authenticated loopback RPC client with JSON/JSONL/table output
+├── src-tauri/              # Tauri v2 desktop binary (13 async IPC commands, CLI bridge, window & event wiring)
 ├── ui/                     # React 19 + TypeScript + Vite frontend with @tanstack/react-virtual
 └── fixtures/               # Deterministic test fixtures and bundled 10-trace SWE sample
 ```
@@ -23,14 +24,15 @@ stratum/
 | Crate | Dependencies | Responsibility |
 | --- | --- | --- |
 | `stratum-types` | `serde`, `serde_json`, `anyhow`, `shell-words` | Canonical wire structs (`SessionSummary`, `TrajectoryEvent`, `LineageEdge`, `SessionFilter`, `SessionProfile`), `HarnessAdapter` and `Analytics` traits, cross-platform `home_dir`/`project_key`/`normalize_cwd`, and non-executing `SpawnHint::from_shell`. |
-| `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `zstd`, `flate2`, `regex`, `time` | Auto-discovery and parsing for 6 local harnesses, HF dataset import/export, bundled SWE sample (`include_bytes!`), and pre-index/pre-export secret redaction. |
+| `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `parquet-format-safe`, `zstd`, `flate2`, `regex`, `time`, `sha2`, `tempfile`, `libc` (Unix), `windows-sys` (Windows) | Auto-discovery and parsing for 6 local harnesses, bounded HF dataset import, private atomic export, bundled SWE sample (`include_bytes!`), v2 import identities, and pre-index/pre-export secret redaction. |
 | `stratum-analytics` | `stratum-types` (pure `std`) | 7-phase cognitive classifier, 5 behavioral anomaly detectors, 64-permutation MinHash + sparse TF-IDF cosine engine, medoid clustering, and English digest/TTS generator. |
-| `stratum-core` | `stratum-types`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `winapi-util` (Windows) | Schema v6 migrations, FTS5 indexing, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
-| `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2 | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 10 IPC handlers, and live `stratum://session-updated` emission. |
+| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v8 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
+| `stratum-cli` | `stratum-types`, `clap`, `serde`, `serde_json`, `dirs`, `ureq` | Argument validation, private discovery-state checks, authenticated loopback RPC, absolute desktop-local path conversion, JSON/JSONL/table rendering, and stable exit codes. |
+| `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2, `hyper`, `tokio`, `getrandom`, `subtle` | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 13 IPC handlers, the opt-in CLI bridge, and live `stratum://session-updated` emission. |
 
-## SQLite WAL Schema (v6) and Query Engine
+## SQLite WAL Schema (v8) and Query Engine
 
-`stratum-core` stores the index in a single bundled SQLite file configured with:
+`stratum-core` stores the index in a single bundled SQLite 3.55.0 file. The migration test asserts that the SQLite runtime matches the bundled headers and is at least 3.54.0. Connections are configured with:
 
 - `PRAGMA foreign_keys = ON`
 - `PRAGMA journal_mode = WAL`
@@ -55,11 +57,12 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `invocations` | Candidate subagent and headless shell calls (`parent_id`, `event_index`, `call_id`, `target`, `native`, `cwd`, `model`, `start_ms`, `end_ms`, `captured`, resolved `edge`). An `AFTER DELETE` trigger clears resolved edges when a child session is deleted. |
 | `launchers` | Which harness or other script a shell script starts, learned from transcripts that write the script (`name`, `target`, `runs`), and which scripts a shell call runs (`event_index`, `runs`). Only masked file names are stored, never script text. |
 | `lineage` (VIEW) | `UNION ALL` of `edges` and resolved `invocations`. |
-| `search` (FTS5) | `unicode61` full-text index. Positive `rowid` values correspond to `events.pk`; negative `rowid` values (`-sessions.pk`) index session metadata (`id`, `title`, `cwd`, `model`, `dataset_name`). `AFTER DELETE` triggers clean up entries automatically. |
+| `search` (FTS5) | `trigram remove_diacritics 1` full-text index over normalized bodies, including full stored text beyond event previews. Positive `rowid` values correspond to `events.pk`; negative `rowid` values (`-sessions.pk`) index session metadata (`id`, `title`, `cwd`, `model`, `dataset_name`). `AFTER DELETE` triggers clean up entries automatically. Terms with fewer than three tokenizer-significant characters use `instr` substring predicates instead of FTS. |
 | `session_analytics` | Precomputed `profile` (`SessionProfile`) and `insights` (`TrajectoryInsights`) keyed by `sessions(pk)`, with partial index `pending_profiles` (`WHERE profile IS NULL`) for incremental migration backfill. |
 | `database_cursors` | Per-session `(updated_ms, fingerprint)` revision cursors keyed by `sessions(pk)` for incremental SQLite sources (`opencode.db`). |
+| `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
 
-### In-Place Migrations (v0 to v6)
+### In-Place Migrations (v0 to v8)
 
 `Store::open` upgrades existing databases inside an `IMMEDIATE` transaction without re-scanning unaffected logs:
 
@@ -67,8 +70,30 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 2. **v1 -> v2**: Creates `session_analytics`, marks existing sessions pending, creates covering index `by_cohort`, and backfills the first bounded batch.
 3. **v2 -> v3**: Normalizes Win32 verbatim prefixes (`\\?\`, `\\?\UNC\`) in `cwd` and adds `rollout_path` with `by_rollout`.
 4. **v3 -> v4**: Fixes case-insensitive `//?/unc/` normalization in `rollout_path`, re-resolves pending UNC captures, creates `database_cursors`, and invalidates cached `opencode.db` source stamps (`modified_ns = -1`) so per-session cursors populate on the next sync.
-5. **v4 -> v5**: Adds `invocations.continues` and `invocations.uncounted`, and rereads all local logs once on the next sync, because the rules for what counts as a spawn changed. Sessions whose log files no longer exist keep their old rows.
-6. **v5 -> v6**: Adds the `launchers` table and `invocations.wrapped`, `projects`, `task` and `pending`, and rereads all local logs once more. An index that skips v5 is still reread only once.
+5. **v4 -> v5**: Rebuilds `search` with the trigram tokenizer by copying the already-normalized bodies, including full text beyond stored previews. The migration preserves signed rowids and recreates both delete triggers after the table swap, inside the same transaction. It does not reparse source logs or run `VACUUM`.
+6. **v5 -> v6**: Creates `hf_redactions` and preflights every imported legacy HF session before commit. `cleaned_native_id` derives each candidate destination from the original persisted key before any in-place scrubbing. Preflight then redacts the summary, reserves every old-to-new identity mapping, and rejects duplicate destinations and unrelated owners.
+7. **v6 -> v7**: Adds `invocations.continues` and `invocations.uncounted`, and rereads all local logs once on the next sync, because the rules for what counts as a spawn changed. Sessions whose log files no longer exist keep their old rows.
+8. **v7 -> v8**: Adds the `launchers` table and `invocations.wrapped`, `projects`, `task` and `pending`, and rereads all local logs once more. An index that skips v7 is still reread only once.
+
+Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, keeps its launch data, and is not reread if it already had both fork steps.
+
+After the schema transaction commits, cleanup resumes in transactions of up to 16 sessions. Each rewrite loads the complete session, remaps old lineage keys, redacts summaries, events, lazy payloads and raw JSON, restores clipped text before scrubbing, then rebuilds bounded previews, FTS rows and cached analytics under the reserved v2 identity. Incoming and outgoing lineage references move with renamed IDs. Readers are refused until the queue is empty, so interrupted upgrades resume without exposing partially cleaned legacy data.
+
+### Private Index Files and Single-Instance Lifetime
+
+The desktop calls `lock_index` before `Store::open` or CLI discovery restoration. On Unix, it creates or tightens the dedicated app directory to `0700`, requires current-user ownership, and requires the index, persistent `.lock`, and any `-wal`, `-shm`, or `-journal` sidecar to be a regular single-link `0600` file. It validates crash-remnant sidecars before SQLite recovery and opens SQLite with no-follow and no-create-fallback behavior. On Windows, it requires persistent ACLs, checks the current user's owner and DACL rules, and rejects reparse points and hard links.
+
+The lock is acquired before any index access, remains held across `app.run` independently of CLI mode, and is never unlinked. A second desktop therefore fails before opening the store or changing CLI discovery state. Read-only connections use the same private-file checks; a writer performs any required legacy permission upgrade first.
+
+### Multilingual Substring Search and Short-Term Fallback
+
+`SearchTerms` rejects a query containing NUL and splits a query into at most 32 whitespace-separated literals. Every term must match the same indexed body. Terms with at least three characters after removing the combining marks ignored by the bundled tokenizer become quoted trigram FTS phrases; punctuation and FTS operators are escaped as literal text. Trigram matching is substring-based rather than token-prefix-based, so continuous Japanese and substrings inside English identifiers are searchable. Matching also benefits from SQLite trigram case folding and `remove_diacritics 1`.
+
+Each shorter term adds an `instr` predicate, using `lower()` only when ASCII case folding is needed. The fallback performs literal matching without diacritic folding, so short NFD spellings remain distinct from precomposed text. Explicit-length `instr` also preserves matches after embedded NUL in stored bodies. Short-only global event searches therefore scan stored bodies and use `search.rowid` order rather than FTS relevance. Global event searches containing a trigram term retain FTS ranking and apply short-term predicates as additional filters.
+
+Snippets use the first short term when present, or the FTS snippet otherwise, and can point into full stored tool output. They are capped at 512 characters. For rows containing NUL, a bounded post-pagination lookup finds the literal position, replaces NUL with spaces, and prevents SQLite text functions from truncating display context.
+
+Session list, project, and cohort text filters search both event bodies and session metadata. Global event search restricts `search.rowid > 0`, so it does not return metadata-only matches.
 
 ## Bounded-Memory Parallel Ingestion and Live Watching
 
@@ -81,6 +106,14 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 - **Isolated heavy waves**: Compressed logs (`.zstd`, `.zst`, `.gz`) and files exceeding 16 MiB run in single-file waves and commit before the next file is parsed, preventing decompressed multi-megabyte payloads from piling up in memory.
 - **Short write transactions**: Commits batch up to `MAX_EVENTS = 5000` events or `WRITE_BUDGET = 30 ms` per transaction so UI readers and the live watcher are never starved. Each file and its cursor commit atomically; if a source file changes between parse and commit, the transaction rolls back, discards the stale file for the next sync, and retries surviving files cleanly.
 - **Append-only JSONL cursors**: `Codex`, `ClaudeCode`, and `Pi` opt into `supports_append()`. `read_complete_lines` advances `next_offset` only past complete newline-terminated lines, preserving torn UTF-8 tails for the next pass. On append, `restore_context` recovers `turn_index` and pending tool names from SQLite without rereading the file.
+
+### Parser Budgets, Regular-File Imports, and Timestamps
+
+HF imports and Pi/DSH parsing bound decoded input, record and event counts, checked names and IDs, retained lazy payloads, and per-document/per-record JSON structure. HF import additionally bounds sessions, files, reported errors, and Parquet expansion; nested JSON-string redaction has its own depth and structural checks. The [Harnesses, Datasets, and Privacy](harnesses-and-datasets.md) limits table is the authoritative list of exact values and scopes. Resource exhaustion aborts the batch before the desktop upserts it. Ordinary per-record errors are reported without importing the invalid row; a document-level error discards that file's parsed prefix.
+
+Dataset imports open the actual input with no-follow or reparse-point checks and verify a regular disk file with one link, rejecting symlinks, hard links, devices, pipes, and other special files. Windows imports additionally reject device namespaces, reserved device names, and alternate data streams.
+
+HF, Pi, and DSH timestamp metadata accepts only the inclusive range `-8_640_000_000_000_000..=8_640_000_000_000_000` ms. Invalid event timestamps become absent; an invalid session start falls back to another valid timestamp or `0`, and invalid end timestamps produce no derived duration. Raw adapter metadata removes only out-of-range numeric fields at known timestamp keys, preserving valid ISO strings and similarly named user content. The UI also guards every `Date`/`Intl` conversion and displays an em dash for an invalid or out-of-range timestamp instead of throwing.
 
 ### Incremental OpenCode Database Sync
 
@@ -147,37 +180,74 @@ Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headles
 
 ## Tauri IPC Layer
 
-`src-tauri/src/main.rs` exposes 10 async commands backed by `tauri::async_runtime::spawn_blocking`. Top-level invoke parameters use `camelCase`; nested payloads and enum variants use `snake_case`.
+`src-tauri/src/main.rs` exposes 13 async commands. Trajectory data commands use `tauri::async_runtime::spawn_blocking`; CLI status and control commands manage the bridge separately. Top-level invoke parameters use `camelCase`; nested payloads and enum variants use `snake_case`.
 
 | Command | Mode | Description |
 | --- | --- | --- |
+| `get_cli_status` | Read | Reports the saved CLI preference, running endpoint, protocol version, and bridge error without exposing the token to the frontend. |
+| `set_cli_enabled` | Write | Enables or disables the loopback bridge and persists the preference; enabling publishes fresh discovery state. |
+| `rotate_cli_token` | Write | Atomically replaces the token and discovery state on the same running endpoint. |
 | `discover_and_sync` | Write | Scans all 6 local adapters (`forceFull?`), resolves lineage, backfills pending analytics, emits `stratum://session-updated`. |
 | `list_sessions` | Read | Paginated session list (`limit` default 100, max 1000) with FTS5, harness, source, dataset, model, project, status, root, error, and subagent filters. |
 | `list_projects` | Read | Aggregates normalized `cwd` groups (`ProjectSummary[]`) applying all active filters except `project`. |
 | `get_session_detail` | Read | Returns `summary`, bounded `events`, `lineage`, and `insights` (including top 5 similar sessions from 150 recent peers). |
-| `get_event_full_payload` | Read | Lazy-loads full `output`, `diff`, `arguments`, and `raw` JSON for a single `(sessionId, eventIndex)`. |
+| `get_event_full_payload` | Read | Lazy-loads nullable `output`, `diff`, `arguments`, and `raw` fields for a single `(sessionId, eventIndex)`. Missing full fields fall back to normalized preview values, and `raw` may contain the event preview. |
 | `get_lineage_tree` | Read | Returns connected `LineageTree` (`root_session_id`, `sessions`, `edges`). |
-| `search_global` | Read | FTS5 literal token-prefix search across event bodies (`limit` default 50, max 500) returning ranked `SearchHit[]`. |
-| `import_dataset` | Write | Parses local HF files (`.jsonl`, `.json`, `.gz`, `.zst`, `.parquet`) and upserts sessions atomically. |
-| `export_dataset` | Read | Reconstructs full unclipped messages from lazy payloads and writes HF-compatible JSONL (with optional secret and home-path redaction). |
+| `search_global` | Read | Trigram FTS5 literal substring search across event bodies, with stored-body fallback for short terms (`limit` default 50, max 500), returning `SearchHit[]`. |
+| `import_dataset` | Write | Parses local HF files (`.jsonl`, `.json`, `.jsonl.gz`, `.json.gz`, `.jsonl.zst`, `.json.zst`, `.parquet`) and upserts sessions atomically. |
+| `export_dataset` | Read | Reconstructs full unclipped messages from lazy payloads and writes HF-compatible JSONL through the shared private atomic exporter. `redactSecrets` defaults to true and `force` to false; desktop replacement consent applies to one export attempt. |
 | `get_cohort_analytics` | Read | Computes `CohortAnalytics` from precomputed `SessionProfile` rows and full-selection denominators. |
 
 Events emitted or consumed:
+
 - `stratum://session-updated` (`{ session_id: string }`): Emitted after source commits; the frontend throttles list/project reloads to 1,000 ms and active detail reloads to 250 ms.
 - `tauri://drag-drop` (`{ paths: string[] }`): Opens the Import dialog pre-filled with dropped dataset paths.
 
-See [crates/stratum-types/README.md](../crates/stratum-types/README.md) for the exact wire contract.
+## Local CLI RPC Bridge
 
-## Reference Performance Measurements
+`src-tauri/src/cli_bridge.rs` owns an opt-in HTTP/1.1 RPC service, while `crates/stratum-cli` is its only supported command-line client. The client and desktop share request and response types from [`stratum-types/src/bridge.rs`](../crates/stratum-types/src/bridge.rs). Only `RpcRequest` carries the `method` tag; response bodies use the corresponding IPC value or `RpcError`.
 
-The following figures come from release-mode synthetic benchmarks (`crates/stratum-core/tests/perf_loop.rs` and `scale.rs`) measured on macOS (`aarch64-apple-darwin`, Apple M5, 10 logical CPUs, 32 GiB RAM). Each `perf_loop` cell ran in a fresh child process (median of 3 runs) measuring total CPU time (including worker threads) and peak RSS via `getrusage`. These are synthetic host-specific reference figures, not hard runtime guarantees.
+### Protocol, Authentication, and Limits
 
-| Benchmark Workload | Measured Time | Peak RSS |
+The service listens on an ephemeral port at literal `127.0.0.1`, never on a non-loopback interface. Clients send one JSON `RpcRequest` by `POST /v1` with no query string and an `Authorization: Bearer` header. Protocol version 1 is recorded in discovery state, and the CLI requires an exact version match. New optional fields can be added without changing the protocol version.
+
+The desktop generates 32 operating-system random bytes and serializes the token as 64 hexadecimal characters. It compares bearer tokens in constant time and checks authorization again after reading the request body, before dispatch. Any `Origin` header is forbidden. Successful and error responses use JSON with `Cache-Control: no-store`; errors carry `code`, `message`, and `retryable`.
+
+- Request bodies are limited to 256 KiB and responses to 32 MiB. HTTP headers use a 32 KiB buffer, and request header/body reads have a 10-second timeout. The overall connection deadline is 630 seconds.
+- At most 32 connections are accepted into the connection set. Eight read workers and one synchronization/import worker are available; a saturated pool returns retryable `busy` instead of queueing unbounded work.
+- Read operations have a 60-second deadline. Sync, import, and export have a 600-second deadline, and a timeout response warns that the blocking operation may still complete.
+- The CLI disables proxies and redirects, validates a literal loopback address before constructing the URL, and never places the token in arguments, environment variables, or URLs.
+- Operation errors expose only allowlisted validation messages or a generic failure, never raw request values or diagnostic chains. Messages longer than 256 bytes or containing non-printable/non-ASCII bytes become generic. Serialized error bodies are limited to 1 KiB, with a fixed fallback on overflow. Human CLI output escapes terminal and bidi controls, while JSON and JSONL preserve structured values.
+
+### Discovery State and Lifecycle
+
+The default discovery path is `io.github.masayanai.stratum/cli/auth.json` under the platform local-data directory. `RuntimeState` contains only `protocol_version`, `endpoint`, and `token`; it is never serialized through Tauri IPC or printed by the CLI. On Unix, the desktop requires a non-symlink `0700` directory and publishes state through a private temporary file and atomic replacement. The enabled preference is kept separately in `enabled.json`, protected as a single-link `0600` file and locked for the lifetime of the endpoint. Windows uses the current user's inherited LocalAppData ACL. A same-account process that can read these files can still use the token.
+
+A pristine installation creates no CLI files. Enabling binds the listener and publishes a fresh token. If CLI access was saved as enabled, restarting binds a listener and publishes another fresh token. Rotation atomically replaces the state on the same endpoint. Disabling aborts the server and its connections, clears the in-memory token, and removes `auth.json`. Explicit exit handling and `Drop` both attempt this shutdown. Another desktop instance cannot replace or unlink live state while the preference lock is held.
+
+### Event Pagination and Cached Rollout Analysis
+
+The bridge adds `get_session_events` directly against `Store`, separately from the frontend's full `get_session_detail` response. It returns ordered bounded previews plus `total`, with default `limit = 100`, a maximum of 1,000, and a zero-based row offset. Offsets count rows rather than sparse event indices. Unknown sessions fail, while an empty page for a known session is valid. The CLI's `session events`, `list`, `projects`, and `search` commands expose their respective pagination behavior; JSONL emits rows without page totals.
+
+`get_rollout_analysis` returns `RolloutAnalysis { summary, insights, lineage }` without event previews. `profile_insights` reads the transactionally cached `session_analytics` profile and insights when available, computes missing entries on demand during post-migration backfill, and derives similar-session peers from up to 150 recent profiles. `rollout digest` reuses those cached insights rather than reconstructing a trajectory.
+
+Import accepts at most 100 absolute desktop-local paths, and export accepts at most 100 session IDs. Export redacts by default and shares the same private atomic implementation with Tauri IPC. An initially absent destination uses atomic no-clobber publication even when `force` is true. Replacement requires explicit force and a regular single-link destination whose identity still matches after staging; index and CLI-state paths remain protected. Forced rename has a residual destination-directory race because inode identity cannot be an atomic rename precondition on portable filesystems, so sensitive exports should use a private directory. See [CLI and AI-Agent Access](cli.md) for command and trust-boundary details.
+
+See [`bridge.rs`](../crates/stratum-types/src/bridge.rs) for the loopback RPC contract and [`ipc.rs`](../crates/stratum-types/src/ipc.rs) for the corresponding IPC values.
+
+## Schema v6 Multilingual Search Reference
+
+The current reference figures come from a release-mode `search_bench` run at commit `524d19e` on Apple Silicon macOS. The synthetic index contains 2,000 sessions and 16,000 mixed Japanese, English, code, and tool-output events. Recorded ingestion was 908.2 ms. Indexed bodies occupied 23,707,720 bytes, FTS including content 50,704,384 bytes, and the complete database 108,478,464 bytes. Global search returned up to 50 hits; list queries included the full matching total and page.
+
+| Query | Global median | List median |
 | --- | ---: | ---: |
-| 10 session detail queries (10,000-session / 105,000-event index, 150 peers each) | 17.9 ms CPU | 9.5 MiB |
-| 1 cohort analytics query (10,000 total sessions, 1,000 clustered) | 19.7 ms CPU | 17.9 MiB |
-| Sync 8 compressed DSH snapshots (64 MiB decoded output) | 418.4 ms CPU | 76.6 MiB |
-| Sync 64 compressed DSH snapshots stress run (512 MiB decoded output) | 3,157.4 ms CPU | 76.8 MiB |
-| 8 concurrent read-only WAL readers (96 MiB payload sweep each) | 166.0 ms CPU | 14.8 MiB |
-| Index 14,336 synthetic sessions from 2,048 files (`scale.rs`, 32 commits) | 818.5 ms wall | — |
-| Filtered `list_sessions` page / `list_projects` on 14,336-session index (`scale.rs`) | 0.18 ms / 0.77 ms median | — |
+| `量子化` | 0.245 ms | 0.385 ms |
+| `量子` | 4.839 ms | 38.553 ms |
+| `量子化 検証` | 0.170 ms | 0.248 ms |
+| `量子化 Rust` | 0.473 ms | 0.530 ms |
+| `process_case` | 4.572 ms | 8.379 ms |
+| `診断結果` | 1.186 ms | 0.113 ms |
+| `診断` | 18.904 ms | 37.835 ms |
+| `診` | 19.874 ms | 37.916 ms |
+
+These are single-host synthetic schema-v6 measurements, not before/after comparisons or performance guarantees. They illustrate the intended trade-off: trigram queries use FTS, while short-only queries scan stored bodies. List queries also compute their full matching total.

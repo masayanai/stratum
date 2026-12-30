@@ -1,25 +1,16 @@
-<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Stratum</title>
   <defs>
-    <linearGradient id="tile" x2=".32" y2="1">
-      <stop stop-color="#297965"/><stop offset=".56" stop-color="#10473e"/><stop offset="1" stop-color="#082b2b"/>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#20594d"/><stop offset="1" stop-color="#123c36"/>
     </linearGradient>
-    <linearGradient id="rim" x2="0" y2="1">
-      <stop stop-color="#8fdbbd"/><stop offset=".6" stop-color="#103e36"/><stop offset="1" stop-color="#041e20"/>
-    </linearGradient>
-    <linearGradient id="face" x2=".85" y2="1">
-      <stop stop-color="white"/><stop offset="1" stop-color="#cfffe5"/>
-    </linearGradient>
-    <linearGradient id="middle">
-      <stop stop-color="#57d9a6"/><stop offset=".55" stop-color="#a1fcd0"/><stop offset="1" stop-color="#55d8b3"/>
-    </linearGradient>
-    <linearGradient id="base">
-      <stop stop-color="#1a9e86"/><stop offset=".55" stop-color="#40c4ab"/><stop offset="1" stop-color="#1aab9a"/>
-    </linearGradient>
-    <path id="layer" d="M242 508 Q219 521 242 537 L473 668 Q512 690 551 668 L782 537 Q805 521 782 508 L725 475 556 570 Q512 595 468 570 L299 475Z"/>
+    <mask id="crossing" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <path d="M341.2,598.1 C391.8,665.4 470,705 545,705 C685,705 762,592 784,470" fill="none" stroke="#000" stroke-width="168"/>
+    </mask>
   </defs>
-  <rect x="103" y="108" width="818" height="822" rx="192" fill="#061d1a" opacity=".21"/>
-  <rect x="100" y="100" width="824" height="824" rx="195" fill="url(#tile)" stroke="url(#rim)" stroke-width="6"/>
-  <use xlink:href="#layer" y="139" fill="url(#base)"/>
-  <use xlink:href="#layer" fill="url(#middle)"/>
-  <path d="M242 367 Q219 381 242 397 L473 528 Q512 550 551 528 L782 397 Q805 381 782 367 L551 236 Q512 214 473 236Z" fill="url(#face)"/>
+  <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#tile)"/>
+  <path d="M240,770 C430,770 630,635 630,430 A172 172 0 0 0 458 258" fill="none" stroke="#f7f2e4" stroke-width="100" stroke-linecap="round" mask="url(#crossing)"/>
+  <path d="M458 258 A172 172 0 0 0 286 430 C286,595 420,705 545,705 C685,705 762,592 784,470" fill="none" stroke="#f7f2e4" stroke-width="100" stroke-linecap="round"/>
+  <circle cx="458" cy="430" r="66" fill="#f4b544"/>
 </svg>

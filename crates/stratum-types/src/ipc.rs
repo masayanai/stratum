@@ -67,6 +67,19 @@ pub struct SessionDetail {
     pub insights: TrajectoryInsights,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionEventPage {
+    pub events: Vec<TrajectoryEvent>,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RolloutAnalysis {
+    pub summary: SessionSummary,
+    pub insights: TrajectoryInsights,
+    pub lineage: LineageGraph,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EventFullPayload {
     pub session_id: String,

@@ -10,11 +10,33 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow.workspace = true
+dirs = "7"
 stratum-types.workspace = true
 stratum-core.workspace = true
 stratum-adapters.workspace = true
 stratum-analytics.workspace = true
 tauri = { version = "2", features = [] }
 
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2"
+tempfile.workspace = true
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+rusqlite.workspace = true
+tauri = { version = "2", features = ["test"] }
+ureq.workspace = true
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem"] }

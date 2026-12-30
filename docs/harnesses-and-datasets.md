@@ -85,7 +85,50 @@ Role and content normalization covers:
 - **Roles** (`role`, `from`, or `type`): `human` -> `user`; `gpt`/`bot`/`model` -> `assistant`; `thought`/`thinking` -> `reasoning`; `function`/`function_call`/`tool_use`/`toolCall`/`action` -> `ToolCall`; `observation`/`tool_result`/`toolResult` -> `ToolResult`.
 - **Reasoning fields**: `reasoning_content`, `thinking`, `thought`, or content blocks with `type: "thinking" | "reasoning"`.
 - **Tool calls**: `tool_calls[]`, `function_call`, content blocks with `type: "tool_call" | "tool_use" | "toolCall" | "function_call"`, JSON-encoded ShareGPT `value`, and SWE `action` strings (normalized as `Bash` with `{"command": ...}`).
-- **Session metadata**: `instance_id` / `session_id` / `id` (prefixed as `hf:<dataset_name>:<source_id>`, with `:duplicate-<N>` suffix if repeated within a batch), `model`, `reward` or `score`, `resolved` or `/info/resolved`, `repo` and `split` tags, `started_at_ms`/`timestamp_ms`/`timestamp`, and `token_usage`/`usage` (including `output_tokens_details.reasoning_tokens`, `prompt_tokens_details.cached_tokens`, `cost.total`, and `/info/model_stats/instance_cost`).
+- **Session metadata**: `instance_id` / `session_id` / `id`, `model`, `reward` or `score`, `resolved` or `/info/resolved`, `repo` and `split` tags, `started_at_ms`/`timestamp_ms`/`timestamp`, and `token_usage`/`usage` (including `output_tokens_details.reasoning_tokens`, `prompt_tokens_details.cached_tokens`, `cost.total`, and `/info/model_stats/instance_cost`). Identity derivation follows the v2 policy below rather than always concatenating raw fields.
+
+### Import Identity and Legacy Cleanup
+
+Stratum sanitizes each row before deriving display fields. A readable native ID such as `bench:42` is retained only when the dataset and source are nonempty, contain neither `:` nor `%`, require no redaction individually or after concatenation, and contain no literal `[REDACTED]`. Its canonical session ID is then `hf:bench:42`.
+
+All other inputs use `v2.<dataset-owner>.<record-identity>` native IDs, producing canonical IDs such as `hf:v2.<64 hex>.<64 hex>`. Length-framed SHA-256 inputs distinguish dataset/source/attempt/row domains without placing sensitive source text in the ID. Rows with both an instance and attempt hash both fields; rows without either use the file stem and row number. Repeated identities receive `.duplicate-N`. An arbitrary string beginning with `hf:` is not treated as an instruction to rekey a row.
+
+Reimporting Stratum's own v2 export preserves a pseudonym only when the row still has the matching exported `session_id`, `instance_id`, `harness`, and `dataset_name` fields, and the import recreates the same dataset owner. Normally, this requires the dataset name used for the original import. If the filename-derived default differs, specify that name explicitly, for example `stratum-cli import ./exports/trajectories.jsonl --dataset-name bench`. A different dataset name creates a different owner and therefore a new pseudonym. When the original name was itself redacted for display, recreating its owner requires the original unredacted name; the displayed masked label is not necessarily sufficient.
+
+Schema v6 applies the same redaction and identity policy to previously indexed HF imports. Migration preflights and reserves every destination atomically. Cleanup then processes up to 16 sessions per transaction and resumes after interruption, rebuilding summaries, clipped previews, lazy payloads, raw JSON, FTS entries, analytics, and lineage references. Readers and CLI RPC remain blocked until the queue is empty. Safe readable IDs are preserved; sensitive or ambiguous legacy IDs become stable v2 pseudonyms.
+
+### Parser Budgets and Regular-File Rules
+
+This table is the authoritative list of parser resource limits. Shared limits apply across one HF import (all files), or to one Pi/DSH parse, except where the scope column says otherwise.
+
+| Resource | Scope | Limit |
+| --- | --- | ---: |
+| Decoded input | Per HF import or Pi/DSH parse | 128 MiB |
+| Decoded record | Per checked HF, Pi, or DSH record | 16 MiB |
+| Records | Per HF import or Pi/DSH parse | 250,000 |
+| Events | Per HF import or Pi/DSH parse; Pi append parsing includes previously accumulated steps | 150,000 |
+| Checked names and IDs | HF dataset names, native IDs, tool-call IDs and tool names; Pi/DSH session IDs; DSH tool and model names | 1,024 bytes per checked value |
+| HF input `instance_id` | Per HF input value | 1,024 bytes |
+| HF input `session_id` / `id` | Per HF input value | 1,027 bytes |
+| Estimated retained lazy payloads | Per HF import or Pi/DSH parse | 384 MiB |
+| JSON structure | Per checked HF document/record, Pi/DSH record, or nested JSON string | 2,000,000 weighted structural units before value-tree allocation |
+| Nested JSON-string decoding depth | Per string sanitized during redaction | 128 |
+| Sessions | Per HF import | 50,000 |
+| Files | Per HF import through the adapter API | 1,024 (CLI bridge: 100) |
+| Reported errors | Per HF import | 100, each redacted and preview-bounded |
+| Values | Per Parquet column | 2,000,000 |
+
+The 1,024-byte limit applies only to the checked fields listed above, not to every identifier or string. For each checked JSON input, structural accounting charges 12 units for `{` and 1 unit for `[` or `,`; quoted content does not consume this budget. Parquet also charges declared uncompressed column sizes and materialized JSON row bytes against the decoded budget. Resource exhaustion aborts the import before the desktop upserts a partial batch. A document-level syntax error discards that file's parsed prefix while preserving other valid imports in the report.
+
+Before materializing complete rows, Parquet import preflights page headers, dictionary references, delta lengths, decimal JSON sizes, and nested JSON costs against the existing 16 MiB per-record and 128 MiB decoded-input budgets. Decimal sizing is exact through 512 significant bytes; larger values use a conservative upper bound that may overcount one digit near powers of ten. Raw Snappy page buffers remain bounded by the decoded-input budget.
+
+Import opens the dataset's final component without following a symlink or reparse point and verifies from the opened handle that it is a regular disk file with exactly one link. Final-component symlinks, hard links, directories, devices, pipes, and other special files are refused. Ancestor symlinks are not categorically rejected. Windows also requires local drive paths and rejects reserved device names, device namespaces, alternate data streams, and trailing spaces or dots in path components.
+
+### Timestamp Handling
+
+HF, Pi, and DSH metadata accepts timestamps in the inclusive range `-8_640_000_000_000_000..=8_640_000_000_000_000` milliseconds. For HF input, `timestamp` values with absolute magnitude below `100_000_000_000` are interpreted as seconds and converted with checked multiplication; explicit `started_at_ms` and `timestamp_ms` values remain milliseconds. Out-of-range event timestamps become absent. An invalid session start uses the earliest valid event timestamp or `0`; an invalid end produces no derived duration.
+
+Raw payloads remove only out-of-range numeric values at known adapter timestamp keys. Valid ISO strings remain in raw form, and similarly named fields inside user content or tool arguments are not scrubbed. The UI separately validates all `Date` and `Intl` inputs and displays an em dash for an invalid or out-of-range timestamp instead of throwing.
 
 ### Export Format
 
@@ -126,14 +169,25 @@ Each exported line has the following top-level shape:
 
 When present in session tags, `repo` and `split` are written back as top-level string fields.
 
+### Private Atomic Export and Overwrite Consent
+
+Tauri IPC and the CLI bridge share one exporter. It canonicalizes existing destination ancestors rather than requiring them to be symlink-free, then applies sensitive-path and application-owned-path checks and refuses the index, its sidecars, and CLI state even before those files exist. A final-component symlink or other non-regular destination is rejected; an existing destination must also have exactly one link. Protected paths remain forbidden when replacement is allowed. The exporter rechecks the canonical parent path, not the parent directory's inode identity.
+
+The exporter writes and syncs a complete private temporary file in the destination filesystem (`0600` on Unix, an owner-only protected DACL on Windows with persistent ACL support). Failure before publication removes the staged file. An initially absent destination is published atomically with no-clobber behavior, even if force was requested. Replacement requires `force: true` or CLI `--force`; after staging, Stratum verifies that the destination is still the initially approved regular single-link file before renaming.
+
+The desktop checkbox **Replace the file if it already exists** grants consent for one export attempt to the displayed path. Submitting, editing that path, or closing the form withdraws consent. The CLI must supply `--force` on each replacement invocation.
+
+A forced rename retains a residual time-of-check/time-of-use race: portable filesystems cannot atomically require that the destination inode is still the one checked immediately before rename. Forced replacement therefore assumes a non-adversarial destination directory. Use a private directory for sensitive exports. Automated redaction still requires a manual review before external sharing.
+
 ## Privacy and Secret Redaction Rules
 
 All redaction logic lives in `crates/stratum-adapters/src/redact.rs` and runs before deriving summaries, previews, FTS5 search text, lazy payloads, or parser error messages.
 
 ### File and Symlink Safeguards
 
-- **No symlink traversal**: Discovery (`collect_inner`), line readers (`read_complete_lines`), `Store::sync_file` (`Stamp::read`), and dataset import/export (`dataset_path`) all inspect `symlink_metadata` and reject symlinks.
-- **Refused credential filenames (`is_sensitive`)**: Any path whose component matches (case-insensitively) `auth.json`, `.credentials.yaml`, `.credentials.json`, `service.json`, or `.env` — including dot- or hyphen-suffixed variants such as `.env.local` or `auth.json.bak-1` — or any path matching the secret regex is refused outright.
+- **Discovery symlink rejection**: Harness discovery (`collect_inner`), line readers (`read_complete_lines`), and `Store::sync_file` (`Stamp::read`) inspect `symlink_metadata` and reject symlinks at the paths they traverse. Dataset import and export do not extend this guarantee to every ancestor.
+- **Final-component and opened-handle checks**: Dataset import rejects a final-component symlink and verifies the opened handle's regular-file type and single-link count. Export likewise rejects a final symlink or non-regular destination and rechecks an existing leaf destination's identity for forced replacement. Existing ancestors are canonicalized; the canonical parent path is rechecked, but the parent directory's inode is not compared before and after staging. Platform no-follow, nonblocking, reparse-point, and device checks do not turn those path checks into an inode-atomic rename guarantee.
+- **Refused credential filenames (`is_sensitive`)**: Any path whose component matches (case-insensitively) `auth.json`, `.credentials.yaml`, `.credentials.json`, `service.json`, or `.env`, including dot- or hyphen-suffixed variants such as `.env.local` or `auth.json.bak-1`, or any path matching the secret regex is refused outright.
 
 ### Structured JSON Sanitization (`redact::value`)
 
@@ -143,7 +197,7 @@ All redaction logic lives in `crates/stratum-adapters/src/redact.rs` and runs be
   - Keys starting with `session_owner.` or matching `api_request_route.credential`, `api_request_blob.message`, `credential`, `credentialid`/`credential_id`, `authorization`, `signature`, or the secret regex are removed.
 - **Masked values (`[REDACTED]`)**:
   - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `password`, `passwd`, `private_key`, or ending with `_api_key`, `_token`, `_password`, `_secret`, `_secret_access_key` are replaced with `"[REDACTED]"`.
-- **Nested JSON strings**: String values beginning with `{` or `[` (such as stringified tool arguments) are parsed, sanitized recursively, and re-serialized so escaped secrets inside JSON strings are masked cleanly without breaking JSON syntax.
+- **Nested JSON strings**: String values beginning with `{`, `[`, or `"` (such as stringified tool arguments) are parsed, sanitized recursively, and re-serialized so escaped secrets inside JSON strings are masked cleanly without breaking JSON syntax. Nested decoding obeys the depth and per-string structural budgets in the limits table; a string that exceeds either boundary becomes `[REDACTED]` rather than being decoded without a bound.
 
 ### Inline Text Redaction (`redact::text`)
 

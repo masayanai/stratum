@@ -19,11 +19,15 @@ it("uses Tauri when present, with the command and argument names the backend dec
   await api.getSessionDetail("s");
   await api.getEventFullPayload("s", 3);
   await api.importDataset(["/a.jsonl"], "a");
-  await api.exportDataset(["s"], "/out.jsonl", true);
+  await api.exportDataset(["s"], "/out.jsonl", true, false);
+  await api.exportDataset(["s"], "/out.jsonl", false, true);
   await api.searchGlobal("q", undefined, 5);
   await api.listProjects({ has_errors: true });
   await api.listProjects({ project: null });
   await api.listProjects(null);
+  await api.getCliStatus();
+  await api.setCliEnabled(true);
+  await api.rotateCliToken();
   expect(calls).toEqual([
     ["discover_and_sync", { forceFull: true }],
     ["list_sessions", { filter: {} }],
@@ -32,11 +36,15 @@ it("uses Tauri when present, with the command and argument names the backend dec
     ["get_session_detail", { sessionId: "s" }],
     ["get_event_full_payload", { sessionId: "s", eventIndex: 3 }],
     ["import_dataset", { paths: ["/a.jsonl"], datasetName: "a" }],
-    ["export_dataset", { sessionIds: ["s"], outputPath: "/out.jsonl", redactSecrets: true }],
+    ["export_dataset", { sessionIds: ["s"], outputPath: "/out.jsonl", redactSecrets: true, force: false }],
+    ["export_dataset", { sessionIds: ["s"], outputPath: "/out.jsonl", redactSecrets: false, force: true }],
     ["search_global", { query: "q", filter: undefined, limit: 5 }],
     ["list_projects", { filter: { has_errors: true } }],
     ["list_projects", { filter: { project: null } }],
     ["list_projects", { filter: null }],
+    ["get_cli_status", {}],
+    ["set_cli_enabled", { enabled: true }],
+    ["rotate_cli_token", {}],
   ]);
 });
 

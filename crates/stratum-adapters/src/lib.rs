@@ -9,7 +9,7 @@ pub mod pi;
 pub mod redact;
 mod util;
 
-pub use hf_dataset::{export_dataset, import_dataset};
+pub use hf_dataset::{export_dataset, export_dataset_stream, import_dataset};
 
 use anyhow::{ensure, Result};
 use serde_json::Value;

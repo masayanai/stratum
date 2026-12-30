@@ -1,7 +1,17 @@
-use crate::{redact, util};
+use crate::{
+    hf_dataset::{
+        fits_json_budget, scrub_dates, valid_date, PayloadBudget, MAX_DECODED_BYTES, MAX_EVENTS,
+        MAX_ID_BYTES, MAX_RECORDS, MAX_RECORD_BYTES,
+    },
+    redact, util,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 use stratum_types::{EventKind, HarnessAdapter, HarnessKind, ParseBatch, SessionSummary};
 
 pub struct PiAdapter;
@@ -43,14 +53,46 @@ fn parse_file(path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<P
         path.extension().is_some_and(|ext| ext == "jsonl"),
         "not a Pi JSONL file"
     );
+    ensure!(
+        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+        "unsafe session file"
+    );
+    let mut input = BufReader::new(File::open(path)?);
+    input.seek(SeekFrom::Start(offset))?;
     let mut session = None;
-    let next_offset = crate::read_complete_lines(path, offset, |position, line| {
+    let mut next_offset = offset;
+    let mut line = Vec::new();
+    let mut payloads = PayloadBudget::default();
+    for record in 0.. {
+        line.clear();
+        let decoded = (next_offset - offset) as usize;
+        let remaining = (MAX_DECODED_BYTES - decoded).min(MAX_RECORD_BYTES);
+        input
+            .by_ref()
+            .take(remaining as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        ensure!(
+            line.len() <= remaining,
+            "Pi decoded byte or record limit exceeded"
+        );
+        // Preserve the live cursor on a partial UTF-8/JSON tail.
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        ensure!(record < MAX_RECORDS, "Pi record count limit exceeded");
+        ensure!(fits_json_budget(&line), "Pi JSON structure limit exceeded");
+        let position = next_offset;
+        next_offset += line.len() as u64;
         if position == 0 {
-            let header = util::parse_json(line).context("parse Pi session header")?;
+            let header = util::parse_json(&line).context("parse Pi session header")?;
             let mut initial = util::new_session(HarnessKind::Pi, native_id(path), path);
             parse_header(&header, &mut initial.summary)?;
+            ensure!(
+                initial.summary.id.len() <= MAX_ID_BYTES,
+                "Pi session ID too long"
+            );
             session = Some(initial);
-            return Ok(());
+            continue;
         }
         if session.is_none() {
             let summary = previous
@@ -60,13 +102,33 @@ fn parse_file(path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<P
                 summary.harness == HarnessKind::Pi,
                 "unexpected previous Pi summary"
             );
-            session = Some(stratum_types::ParsedSession::new(summary.clone()));
+            ensure!(summary.id.len() <= MAX_ID_BYTES, "Pi session ID too long");
+            let mut summary = summary.clone();
+            if !valid_date(summary.started_at_ms) {
+                summary.started_at_ms = 0;
+            }
+            summary.ended_at_ms = summary.ended_at_ms.filter(|&ms| valid_date(ms));
+            session = Some(stratum_types::ParsedSession::new(summary));
         }
-        if let Ok(entry) = serde_json::from_slice(line) {
-            parse_entry(&entry, session.as_mut().unwrap())?;
+        if let Ok(mut entry) = serde_json::from_slice::<Value>(&line) {
+            scrub_dates(&mut entry, &["timestamp"]);
+            if let Some(message) = entry.get_mut("message") {
+                scrub_dates(message, &["timestamp"]);
+            }
+            let session = session.as_mut().unwrap();
+            let blocks = entry
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            ensure!(
+                (session.summary.step_count as usize).saturating_add(blocks.max(1)) <= MAX_EVENTS,
+                "Pi event limit exceeded"
+            );
+            let before = session.payloads.len();
+            parse_entry(&entry, session)?;
+            payloads.add(&session.payloads[before..])?;
         }
-        Ok(())
-    })?;
+    }
     if let Some(session) = &mut session {
         util::finish(session);
     }
@@ -90,7 +152,9 @@ fn parse_header(header: &Value, summary: &mut SessionSummary) -> Result<()> {
         summary.title = id;
     }
     summary.cwd = util::string(header.get("cwd"));
-    summary.started_at_ms = util::timestamp(header.get("timestamp")).unwrap_or(0);
+    summary.started_at_ms = util::timestamp(header.get("timestamp"))
+        .filter(|&ms| valid_date(ms))
+        .unwrap_or(0);
     if let Some(parent) = header
         .get("parentSession")
         .or_else(|| header.get("parent_session"))
@@ -113,7 +177,7 @@ fn parse_entry(entry: &Value, session: &mut stratum_types::ParsedSession) -> Res
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let timestamp = util::timestamp(entry.get("timestamp"));
+    let timestamp = util::timestamp(entry.get("timestamp")).filter(|&ms| valid_date(ms));
     match kind {
         "message" => parse_message(entry, timestamp, session),
         "model_change" => {
@@ -196,7 +260,9 @@ fn parse_message(
     let Some(message) = entry.get("message") else {
         return;
     };
-    let timestamp = util::timestamp(message.get("timestamp")).or(timestamp);
+    let timestamp = util::timestamp(message.get("timestamp"))
+        .filter(|&ms| valid_date(ms))
+        .or(timestamp);
     let role = message
         .get("role")
         .and_then(Value::as_str)
@@ -245,12 +311,21 @@ fn parse_message(
                     None,
                 ),
                 timestamp,
-                util::timestamp(message.get("durationMs")),
+                duration_ms(message, timestamp),
                 Some(entry.clone()),
             );
         }
         _ => {}
     }
+}
+
+fn duration_ms(message: &Value, timestamp: Option<i64>) -> Option<i64> {
+    util::timestamp(message.get("durationMs")).filter(|&duration| {
+        timestamp
+            .unwrap_or(0)
+            .checked_add(duration.max(0))
+            .is_some_and(valid_date)
+    })
 }
 
 fn parse_assistant(
@@ -271,7 +346,7 @@ fn parse_assistant(
             tokens.cost_usd = Some(tokens.cost_usd.unwrap_or(0.0) + cost);
         }
     }
-    let duration = message.get("durationMs").and_then(Value::as_i64);
+    let duration = duration_ms(message, timestamp);
     let Some(blocks) = message.get("content").and_then(Value::as_array) else {
         let content = util::content_text(message.get("content"));
         if !content.is_empty() {
@@ -286,6 +361,14 @@ fn parse_assistant(
         return;
     };
     for (block_index, block) in blocks.iter().enumerate() {
+        // Keep the shape used by full_text, without copying sibling blocks.
+        let raw = || {
+            if blocks.len() == 1 {
+                entry.clone()
+            } else {
+                serde_json::json!({"type":"message","message":{"role":"assistant","content":[block]}})
+            }
+        };
         match block
             .get("type")
             .and_then(Value::as_str)
@@ -306,7 +389,7 @@ fn parse_assistant(
                         },
                         timestamp,
                         duration,
-                        Some(entry.clone()),
+                        Some(raw()),
                     );
                 }
             }
@@ -318,7 +401,7 @@ fn parse_assistant(
                         EventKind::AssistantOutput { content },
                         timestamp,
                         duration,
-                        Some(entry.clone()),
+                        Some(raw()),
                     );
                 }
             }
@@ -332,7 +415,7 @@ fn parse_assistant(
                     util::tool_call(call_id, name, block.get("arguments")),
                     timestamp,
                     duration,
-                    Some(entry.clone()),
+                    Some(raw()),
                 );
             }
             _ => {}
@@ -476,6 +559,64 @@ mod tests {
         )?;
         assert_eq!(next.next_offset, full.len() as u64);
         assert_eq!(next.sessions[0].events[0].index, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn high_fanout_preserves_each_block_once_and_bounded_tails() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fanout.jsonl");
+        let mut blocks = vec![json!({"type":"text","text":"short"}); 4096];
+        blocks[0] = json!({"type":"thinking","thinking":"a".repeat(5000)});
+        blocks[1] = json!({"type":"toolCall","id":"call","name":"read","arguments":{"path":"one"}});
+        let entry = json!({"type":"message","message":{"role":"assistant","content":blocks,
+            "timestamp":8_640_000_000_000_000_i64,"durationMs":1}});
+        let input = format!(
+            "{{\"type\":\"session\",\"id\":\"pi\",\"timestamp\":{}}}\n{entry}\n",
+            i64::MIN
+        );
+        fs::write(&path, &input)?;
+        let start = std::time::Instant::now();
+        let batch = PiAdapter.parse(&path, 0, &[])?;
+        let elapsed = start.elapsed();
+        let session = &batch.sessions[0];
+        assert_eq!(session.events.len(), 4096);
+        assert_eq!(session.summary.ended_at_ms, Some(8_640_000_000_000_000));
+        assert_eq!(session.events[0].duration_ms, None);
+        assert!(session
+            .payloads
+            .iter()
+            .all(
+                |payload| payload.raw.as_ref().unwrap()["message"]["content"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    == 1
+            ));
+        assert_eq!(
+            session.payloads[0].raw.as_ref().unwrap()["message"]["content"][0]["thinking"]
+                .as_str()
+                .unwrap()
+                .len(),
+            5000
+        );
+        let bytes: usize = session
+            .payloads
+            .iter()
+            .map(|p| p.raw.as_ref().unwrap().to_string().len())
+            .sum();
+        assert!(bytes < input.len() * 5);
+        eprintln!(
+            "Pi 4096 blocks: {elapsed:?}, {} input bytes, {bytes} raw bytes",
+            input.len()
+        );
+        File::create(&path)?.set_len(MAX_RECORD_BYTES as u64 + 1)?;
+        assert!(PiAdapter
+            .parse(&path, 0, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("limit"));
         Ok(())
     }
 

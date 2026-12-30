@@ -9,6 +9,7 @@ import { type Messages, useMessages } from "../lib/i18n";
 import { parentLink } from "../lib/lineage";
 import { actionParts } from "./ActionRow";
 import { DiffView, Output } from "./Code";
+import { CopyButton } from "./CopyButton";
 import { Icon } from "./Icon";
 import { LinkEvidence } from "./PortalCard";
 import { stepLabel } from "./Scrubber";
@@ -274,21 +275,6 @@ function usePayload(sessionId: string, step: Step) {
     };
   }, [api, sessionId, step.index, call, result]);
   return state;
-}
-
-function CopyButton({ text }: { text: string }) {
-  const t = useMessages();
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1200);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  return (
-    <button className="icon-button" aria-label={copied ? t.inspector.copied : t.inspector.copy} disabled={!text} onClick={() => navigator.clipboard.writeText(text).then(() => setCopied(true))}>
-      {copied ? <span className="copied">{t.inspector.copied}</span> : <Icon name="copy" size={14} />}
-    </button>
-  );
 }
 
 function pretty(json: string): string {

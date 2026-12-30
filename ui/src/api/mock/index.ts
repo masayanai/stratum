@@ -1,3 +1,4 @@
+import { DesktopRequiredError } from "../errors";
 import { projectKey, projectsOf } from "../projects";
 import type { Anomaly, CohortAnalytics, LineageGraph, SearchHit, SessionFilter, StratumApi, TrajectoryEvent } from "../types";
 import { type MockSession, TrajectoryBuilder } from "./builder";
@@ -16,6 +17,10 @@ export function createMockApi({ now = Date.now(), live = true } = {}): StratumAp
     const session = sessions.get(id);
     if (!session) throw new Error(`Session not found: ${id}`);
     return session;
+  };
+
+  const needsDesktop = async () => {
+    throw new DesktopRequiredError("CLI access needs the desktop app. This browser preview uses sample data.");
   };
 
   let step = 0;
@@ -116,6 +121,10 @@ export function createMockApi({ now = Date.now(), live = true } = {}): StratumAp
     },
 
     getCohortAnalytics: async (filter) => reply(cohort(select(sessions, filter))),
+
+    getCliStatus: () => reply({ enabled: false, running: false, protocol_version: 1, endpoint: null, error: null }),
+    setCliEnabled: needsDesktop,
+    rotateCliToken: needsDesktop,
 
     onSessionUpdated: (handler) => {
       listeners.add(handler);

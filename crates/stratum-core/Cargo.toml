@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+stratum-adapters.workspace = true
 stratum-types.workspace = true
 stratum-analytics.workspace = true
 anyhow.workspace = true
@@ -17,9 +18,14 @@ regex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-stratum-adapters.workspace = true
 parquet.workspace = true
 zstd.workspace = true
+# Exercise the binary ACE layouts and authorization policy on all CI hosts.
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }

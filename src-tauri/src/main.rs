@@ -1,7 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Without custom-protocol, Tauri trusts the development server with desktop IPC.
+#[cfg(all(not(debug_assertions), not(feature = "custom-protocol")))]
+compile_error!(
+    "Stratum release builds require the embedded UI. Run `pnpm --dir ui build` and build with `--features custom-protocol`."
+);
+
+mod cli_bridge;
+
+use anyhow::{ensure, Context};
+use cli_bridge::{get_cli_status, rotate_cli_token, set_cli_enabled, Bridge, SharedBridge};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use stratum_analytics::Engine;
@@ -25,9 +35,11 @@ fn watch(app: AppHandle, writer: Arc<Mutex<Store>>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct AppState {
     path: PathBuf,
     writer: Arc<Mutex<Store>>,
+    updated: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 // Keep parsing and SQLite off the UI thread. Readers use separate WAL snapshots.
@@ -46,42 +58,79 @@ impl AppState {
         .map_err(|e| e.to_string())
     }
 
-    async fn write<T: Send + 'static>(
+    fn sync(&self, force_full: bool) -> SyncReport {
+        stratum_core::discover_and_sync(
+            &self.writer,
+            &stratum_adapters::registry(),
+            force_full,
+            |id| (self.updated)(id),
+        )
+    }
+
+    fn import(&self, paths: &[String], dataset_name: Option<&str>) -> anyhow::Result<ImportReport> {
+        let (report, sessions) = stratum_adapters::import_dataset(paths, dataset_name)?;
+        self.writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("index lock poisoned"))?
+            .upsert_sessions(&sessions)?;
+        Ok(report)
+    }
+
+    fn export(
         &self,
-        f: impl FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
-    ) -> IpcResult<T> {
-        let writer = self.writer.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut store = writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
-            f(&mut store)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        ids: &[String],
+        output: &Path,
+        redact: bool,
+        force: bool,
+    ) -> anyhow::Result<ExportReport> {
+        let data = self
+            .path
+            .parent()
+            .context("Missing app data directory")?
+            .canonicalize()?;
+        let index = self.path.canonicalize()?;
+        let index_dir = index.parent().context("Missing index directory")?;
+        let index_name = index
+            .file_name()
+            .context("Missing index name")?
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let store = Store::open_reader(&self.path)?;
+        stratum_adapters::export_dataset_stream(
+            ids.iter().map(|id| store.session_for_export(id)),
+            output,
+            redact,
+            force,
+            |target| {
+                // Protect the index and its sidecars, plus all CLI state, even
+                // before the WAL, preference or discovery file has been created.
+                let child =
+                    |base: &Path| target.strip_prefix(base).ok().and_then(|p| p.iter().next());
+                let cli = child(&data).is_some_and(|name| name.eq_ignore_ascii_case("cli"));
+                let database = child(index_dir).is_some_and(|name| {
+                    name.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with(&index_name)
+                });
+                ensure!(
+                    !cli && !database,
+                    "Cannot export over the desktop index or CLI state"
+                );
+                Ok(())
+            },
+        )
     }
 }
 
 #[tauri::command]
 async fn discover_and_sync(
-    app: AppHandle,
     state: State<'_, AppState>,
     force_full: Option<bool>,
 ) -> IpcResult<SyncReport> {
-    let writer = state.writer.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        stratum_core::discover_and_sync(
-            &writer,
-            &stratum_adapters::registry(),
-            force_full.unwrap_or(false),
-            |session_id| {
-                let _ = app.emit(SESSION_UPDATED, SessionUpdated { session_id });
-            },
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.sync(force_full.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -151,14 +200,11 @@ async fn import_dataset(
     paths: Vec<String>,
     dataset_name: Option<String>,
 ) -> IpcResult<ImportReport> {
-    state
-        .write(move |store| {
-            let (report, sessions) =
-                stratum_adapters::import_dataset(&paths, dataset_name.as_deref())?;
-            store.upsert_sessions(&sessions)?;
-            Ok(report)
-        })
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.import(&paths, dataset_name.as_deref()))
         .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -166,17 +212,21 @@ async fn export_dataset(
     state: State<'_, AppState>,
     session_ids: Vec<String>,
     output_path: String,
-    redact_secrets: bool,
+    redact_secrets: Option<bool>,
+    force: Option<bool>,
 ) -> IpcResult<ExportReport> {
-    state
-        .read(move |store| {
-            let sessions = session_ids
-                .iter()
-                .map(|id| store.session_for_export(id))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            stratum_adapters::export_dataset(&sessions, output_path.as_ref(), redact_secrets)
-        })
-        .await
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.export(
+            &session_ids,
+            output_path.as_ref(),
+            redact_secrets.unwrap_or(true),
+            force.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -189,33 +239,71 @@ async fn get_cohort_analytics(
         .await
 }
 
-fn main() {
-    tauri::Builder::default()
-        .setup(|app| {
-            let directory = app.path().app_local_data_dir()?;
-            std::fs::create_dir_all(&directory)?;
-            let path = directory.join("stratum.sqlite3");
-            let writer = Arc::new(Mutex::new(Store::open(&path)?));
-            if let Err(err) = watch(app.handle().clone(), writer.clone()) {
-                eprintln!("Live session updates unavailable: {err}");
-            }
-            app.manage(AppState { path, writer });
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            discover_and_sync,
-            list_sessions,
-            list_projects,
-            get_session_detail,
-            get_event_full_payload,
-            get_lineage_tree,
-            search_global,
-            import_dataset,
-            export_dataset,
-            get_cohort_analytics,
-        ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Stratum");
+fn open_index(directory: &Path) -> anyhow::Result<(std::fs::File, PathBuf, Store)> {
+    let path = directory.join("stratum.sqlite3");
+    let instance = stratum_core::lock_index(&path)?;
+    let writer = Store::open(&path)?;
+    Ok((instance, path, writer))
+}
+
+fn main() -> anyhow::Result<()> {
+    let data = dirs::data_local_dir().context("Missing local data directory")?;
+    run_desktop(&data, |context| {
+        tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![
+                get_cli_status,
+                set_cli_enabled,
+                rotate_cli_token,
+                discover_and_sync,
+                list_sessions,
+                list_projects,
+                get_session_detail,
+                get_event_full_payload,
+                get_lineage_tree,
+                search_global,
+                import_dataset,
+                export_dataset,
+                get_cohort_analytics,
+            ])
+            .build(context)
+    })
+}
+
+fn run_desktop(
+    data: &Path,
+    build: impl FnOnce(tauri::Context<tauri::Wry>) -> tauri::Result<tauri::App>,
+) -> anyhow::Result<()> {
+    // Match Tauri's app_local_data_dir and the CLI without building a runtime
+    // or any windows. The guard lives across app.run, independently of CLI mode.
+    let context = tauri::generate_context!();
+    let directory = data.join(&context.config().identifier);
+    let (_instance, path, store) = open_index(&directory)?;
+    let app = build(context)?;
+    let writer = Arc::new(Mutex::new(store));
+    if let Err(err) = watch(app.handle().clone(), writer.clone()) {
+        eprintln!("Live session updates unavailable: {err}");
+    }
+    let events = app.handle().clone();
+    let state = AppState {
+        path,
+        writer,
+        updated: Arc::new(move |session_id| {
+            let _ = events.emit(SESSION_UPDATED, SessionUpdated { session_id });
+        }),
+    };
+    app.manage(Arc::new(Mutex::new(Bridge::restore(
+        directory,
+        state.clone(),
+    ))));
+    app.manage(state);
+    app.run(|app, event| {
+        // Tauri can terminate the process without running managed-state destructors.
+        if matches!(event, tauri::RunEvent::Exit) {
+            let bridge = app.state::<SharedBridge>();
+            bridge.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+        }
+    });
+    Ok(())
 }
 
 #[test]

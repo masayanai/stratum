@@ -13,6 +13,7 @@ export const HARNESS_LABEL: Record<HarnessKind, string> = {
   hf_dataset: "Hugging Face",
 };
 
+const UNKNOWN_TIME = "—";
 const UNITS = {
   en: { ms: "ms", s: "s", m: "m ", h: "h " },
   ja: { ms: "ms", s: "秒", m: "分", h: "時間" },
@@ -20,6 +21,7 @@ const UNITS = {
 
 export function duration(ms: number | null | undefined, locale: Locale = "en"): string {
   if (ms == null) return "";
+  if (!Number.isFinite(ms)) return UNKNOWN_TIME;
   const u = UNITS[locale];
   if (ms < 1000) return `${Math.round(ms)}${u.ms}`;
   const s = ms / 1000;
@@ -33,6 +35,7 @@ export function duration(ms: number | null | undefined, locale: Locale = "en"): 
 
 /** Offset from the start of a session, as m:ss or h:mm:ss. */
 export function elapsed(ms: number): string {
+  if (!Number.isFinite(ms)) return UNKNOWN_TIME;
   const total = Math.max(0, Math.floor(ms / 1000));
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
@@ -73,10 +76,14 @@ const fullFormat = new Intl.DateTimeFormat("en-CA", {
   hourCycle: "h23",
 });
 
-export const clock = (ms: number) => clockFormat.format(ms);
-export const fullTime = (ms: number) => `${fullFormat.format(ms).replace(",", "")} JST`;
+// Stored i64 timestamps can exceed the inclusive range accepted by Date and Intl.
+const validTimestamp = (ms: number) => Number.isFinite(ms) && Math.abs(ms) <= 8_640_000_000_000_000;
+
+export const clock = (ms: number) => validTimestamp(ms) ? clockFormat.format(ms) : UNKNOWN_TIME;
+export const fullTime = (ms: number) => validTimestamp(ms) ? `${fullFormat.format(ms).replace(",", "")} JST` : UNKNOWN_TIME;
 
 export function relativeTime(ms: number, now = Date.now(), locale: Locale = "en"): string {
+  if (!validTimestamp(ms) || !validTimestamp(now)) return UNKNOWN_TIME;
   const min = Math.floor((now - ms) / 60_000);
   if (min < 1) return locale === "ja" ? "たった今" : "now";
   if (min < 60) return locale === "ja" ? `${min}分前` : `${min}m ago`;
@@ -89,6 +96,8 @@ const jstDay = (ms: number) => Math.floor((ms + 9 * 3_600_000) / 86_400_000);
 export type DayGroup = "today" | "yesterday" | "week" | "older";
 
 export function dayGroup(ms: number, now = Date.now()): DayGroup {
+  // Keep finite values in sort order even when they fall outside the Date range.
+  if (!Number.isFinite(ms) || !Number.isFinite(now)) return "older";
   const diff = jstDay(now) - jstDay(ms);
   if (diff <= 0) return "today";
   if (diff === 1) return "yesterday";

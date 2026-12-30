@@ -1,0 +1,147 @@
+//! Versions 5 and 6 mean two different things: upstream Stratum used them for
+//! trigram search and the Hugging Face cleanup, and this fork for launch links.
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use std::path::Path;
+use stratum_core::Store;
+use stratum_types::{HarnessKind, SessionFilter, SessionSummary, SourceKind};
+
+const TO_V4: [&str; 5] = [
+    include_str!("../src/schema.sql"),
+    include_str!("../src/v1.sql"),
+    include_str!("../src/v2.sql"),
+    include_str!("../src/v3.sql"),
+    include_str!("../src/v4.sql"),
+];
+const TRIGRAM: &str = include_str!("../src/v5.sql");
+const CLEANUP: &str = include_str!("../src/v6.sql");
+const COUNTS: &str = include_str!("../src/v7.sql");
+const LAUNCHERS: &str = include_str!("../src/v8.sql");
+
+/// An index as an older version left it, with one session whose log is gone.
+fn seed(path: &Path, steps: &[&str], version: i64) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    // Before trigram search, `schema.sql` created this table instead.
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE search USING fts5(
+            body, session_id UNINDEXED, event_index UNINDEXED, tokenize='unicode61'
+        );",
+    )?;
+    for sql in TO_V4.iter().chain(steps) {
+        db.execute_batch(sql)?;
+    }
+    db.pragma_update(None, "user_version", version)?;
+    let summary = SessionSummary::new(HarnessKind::Codex, "old", "/gone/old.jsonl");
+    db.execute(
+        "INSERT INTO sessions(pk,id,summary) VALUES(7,?,?)",
+        params![summary.id, serde_json::to_string(&summary)?],
+    )?;
+    db.execute_batch(
+        r#"INSERT INTO sources VALUES('/gone/old.jsonl', 1234, 500, 9, 456);
+        INSERT INTO events VALUES(41,'codex:old',0,
+            '{"id":"e","index":0,"turn_index":0,"kind":"user_prompt","content":"量子化の検証"}');
+        INSERT INTO search(rowid,body,session_id,event_index) VALUES
+            (-7,'old','codex:old',0), (41,'量子化の検証','codex:old',0);
+        INSERT INTO invocations(parent_id,event_index,call_id,target,native)
+            VALUES('codex:old',0,'call','codex',0);"#,
+    )?;
+    if steps.contains(&LAUNCHERS) {
+        db.execute_batch(
+            "INSERT INTO launchers(session_id,name,target) VALUES('codex:old','run.sh','codex');",
+        )?;
+    }
+    Ok(db)
+}
+
+fn schema(db: &Connection) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT type || ' ' || name || ' ' || coalesce(sql,'') FROM sqlite_schema ORDER BY 1",
+    )?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[test]
+fn every_layout_of_versions_4_to_8_reaches_the_same_schema() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fresh = dir.path().join("fresh.db");
+    drop(Store::open(&fresh)?);
+    let fresh = Connection::open(&fresh)?;
+    let expected = schema(&fresh)?;
+    let version = |db: &Connection| -> Result<i64> {
+        Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+    assert_eq!(version(&fresh)?, 8);
+
+    for (name, steps, number) in [
+        ("v4", &[][..], 4),
+        ("upstream-v5", &[TRIGRAM][..], 5),
+        ("upstream-v6", &[TRIGRAM, CLEANUP][..], 6),
+        ("fork-v5", &[COUNTS][..], 5),
+        ("fork-v6", &[COUNTS, LAUNCHERS][..], 6),
+        ("v7", &[TRIGRAM, CLEANUP, COUNTS][..], 7),
+        ("v8", &[TRIGRAM, CLEANUP, COUNTS, LAUNCHERS][..], 8),
+    ] {
+        let path = dir.path().join(format!("{name}.db"));
+        drop(seed(&path, steps, number)?);
+        // The second open must change nothing.
+        for _ in 0..2 {
+            let store = Store::open(&path)?;
+            let db = Connection::open(&path)?;
+            assert_eq!(version(&db)?, 8, "{name}");
+            assert_eq!(schema(&db)?, expected, "{name}");
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;
+            let hits = store.search_global("量子化", &SessionFilter::default(), None)?;
+            assert_eq!(hits.len(), 1, "{name}");
+            let one = |sql: &str| -> Result<i64> { Ok(db.query_row(sql, [], |r| r.get(0))?) };
+            assert_eq!(one("SELECT count(*) FROM invocations")?, 1, "{name}");
+            // Logs are reread only if the index lacked one of the fork's steps.
+            let complete = steps.contains(&LAUNCHERS);
+            let stamp = if complete { 1234 } else { -1 };
+            assert_eq!(one("SELECT modified_ns FROM sources")?, stamp, "{name}");
+            let scripts = one("SELECT count(*) FROM launchers")?;
+            assert_eq!(scripts, i64::from(complete), "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn old_fork_indexes_get_the_hugging_face_cleanup_before_any_reader() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (steps, number) in [(&[COUNTS][..], 5), (&[COUNTS, LAUNCHERS][..], 6)] {
+        let path = dir.path().join(format!("fork-{number}.db"));
+        let db = seed(&path, steps, number)?;
+        let mut summary = SessionSummary::new(HarnessKind::HfDataset, "set:1:sk-hidden12345", "a");
+        summary.source_kind = SourceKind::Imported;
+        summary.dataset_name = Some("set".into());
+        drop(db);
+        // Without imports, there is nothing to clean, but search still differs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        assert!(Store::open_reader(&path).is_err());
+        let db = Connection::open(&path)?;
+        db.execute(
+            "INSERT INTO sessions(id,summary) VALUES(?,?)",
+            params![summary.id, serde_json::to_string(&summary)?],
+        )?;
+        drop(db);
+        // Reading first would show the credential in the old ID.
+        let error = Store::open_reader(&path)
+            .err()
+            .expect("read before cleanup");
+        assert!(
+            error.to_string().contains("upgrade it before reading"),
+            "{error}"
+        );
+        let _writer = Store::open(&path)?;
+        let list = Store::open_reader(&path)?.list_sessions(&SessionFilter::default())?;
+        assert_eq!(list.total, 2);
+        assert!(!format!("{list:?}").contains("hidden"), "{list:?}");
+    }
+    Ok(())
+}

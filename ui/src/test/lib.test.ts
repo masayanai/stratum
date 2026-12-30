@@ -6,7 +6,7 @@ import { failureExcerpt } from "../components/ActionRow";
 import { histogram, niceMax } from "../components/Charts";
 import { findSlot } from "../components/Scrubber";
 import { buildTrajectory, filterBlocks, groupActions, isError, navigableSteps, scrubSlots } from "../lib/episodes";
-import { compact, duration, elapsed, relativeTime, shortId, tailPath } from "../lib/format";
+import { clock, compact, dayGroup, duration, elapsed, fullTime, relativeTime, shortId, tailPath } from "../lib/format";
 import { ancestry, childLinks, lineageRows, parentLink, timeTicks } from "../lib/lineage";
 import { formatRoute, parseRoute, sessionFilter } from "../lib/route";
 
@@ -183,6 +183,40 @@ describe("route", () => {
 });
 
 describe("format", () => {
+  const limit = 8_640_000_000_000_000;
+
+  it("keeps both Date limits and pre-epoch times in the localized JST format", () => {
+    for (const ms of [-limit, limit]) {
+      expect(clock(ms)).toMatch(/^\d{2}:\d{2}$/);
+      expect(fullTime(ms)).toContain(`${clock(ms)}:`);
+    }
+    expect(relativeTime(-limit, NOW)).toBe("Apr 20");
+    expect(relativeTime(limit, NOW, "ja")).toBe("たった今");
+    expect(fullTime(-86_400_000)).toBe("1969-12-31 09:00:00 JST");
+    expect(relativeTime(-86_400_000, NOW, "ja")).toBe("12月31日");
+  });
+
+  it("uses a placeholder for invalid timestamps, including future and past i64 values", () => {
+    const outOfRange = [9_000_000_000_000_000, limit + 1, -limit - 1, Number(2n ** 63n - 1n), -(2 ** 63)];
+    for (const value of [...outOfRange, NaN, Infinity, -Infinity, new Date(NaN), "NaN", null, undefined]) {
+      const ms = value as number; // Exercise malformed runtime values outside the IPC type.
+      expect(clock(ms)).toBe("—");
+      expect(fullTime(ms)).toBe("—");
+      expect(relativeTime(ms, NOW)).toBe("—");
+      expect(relativeTime(ms, NOW, "ja")).toBe("—");
+    }
+    expect(relativeTime(NOW, NaN)).toBe("—");
+    expect(dayGroup(NaN, NOW)).toBe("older");
+  });
+
+  it("does not display non-finite offsets or durations", () => {
+    for (const ms of [NaN, Infinity, -Infinity]) {
+      expect(elapsed(ms)).toBe("—");
+      expect(duration(ms, "ja")).toBe("—");
+    }
+    expect(duration(null)).toBe("");
+  });
+
   it("formats durations, counts, times and paths", () => {
     expect([0, 950, 1500, 59_700, 60_000, 3_725_000].map((ms) => duration(ms))).toEqual(["0ms", "950ms", "1.5s", "1m 00s", "1m 00s", "1h 02m"]);
     expect(elapsed(3_725_000)).toBe("1:02:05");
