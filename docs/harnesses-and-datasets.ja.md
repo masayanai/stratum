@@ -2,7 +2,7 @@
 
 [English](harnesses-and-datasets.md) | **日本語**
 
-Stratum は macOS、Windows、Linux 上で 6 種類の AI コーディングエージェントハーネスのローカルログを自動検出し、Hugging Face 互換の軌跡データセットをインポートおよびエクスポートする。すべてのアダプタは検出段階でシンボリックリンクと認証情報ファイルを除外し、SQLite 索引やエクスポートファイルへ書き出す前に機密情報を伏字化する。
+Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエージェントハーネスのローカルログを自動検出し、Hugging Face 互換の軌跡データセットをインポートおよびエクスポートする。すべてのアダプタは検出段階でシンボリックリンクと認証情報ファイルを除外し、SQLite 索引やエクスポートファイルへ書き出す前に機密情報を伏字化する。
 
 ## ホームディレクトリとデータディレクトリの解決規則
 
@@ -28,6 +28,7 @@ Stratum は macOS、Windows、Linux 上で 6 種類の AI コーディングエ�
 | **Pi Coding Agent** | `pi:` | `~/.pi/agent/sessions/**/*.jsonl` | `%USERPROFILE%\.pi\agent\sessions\**\*.jsonl` | 追記型 v3 JSONL |
 | **mini-swe-agent** | `mini_swe_agent:` | `$XDG_DATA_HOME/mini-swe-agent/**/*.traj.json`<br>`~/.local/share/mini-swe-agent/**/*.traj.json`<br>`~/.mini-swe-agent/**/*.traj.json` | `%LOCALAPPDATA%\mini-swe-agent\**\*.traj.json`<br>`%APPDATA%\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.local\share\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.mini-swe-agent\**\*.traj.json` | スナップショット JSON |
 | **DeepSeek Harness** | `dsh:` | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | `%USERPROFILE%\.dsh\sessions\**\session.v3.jsonl.zstd` | スナップショット Zstd v3 JSONL |
+| **Grok Build** | `grok:` | `~/.grok/sessions/<project>/<session>/updates.jsonl` | `%USERPROFILE%\.grok\sessions\<project>\<session>\updates.jsonl` | 追記専用 JSONL |
 
 初回スキャン（`discover_and_sync`）とライブ監視（`watch_roots`）は同一のディレクトリ集合を対象とする。
 
@@ -65,6 +66,12 @@ Stratum は macOS、Windows、Linux 上で 6 種類の AI コーディングエ�
    - Zstandard 圧縮された v3 JSONL（`session.v3.jsonl.zstd`）をストリーム復号する。複数行にまたがる JSON オブジェクト、改行を挟まない連結 Zstd フレーム、書き込み途中の不完全な末尾フレームを許容する。
    - `user/message`、`system/message`、`assistant/message`（`reasoning-chunks`、`text-chunks`、`tool-call-chunks`）、`tool/call`、`tool/result`、`session/title`、`model/selection`、`session/end`、`session/error`、承認および再試行の状態イベントを解析する。
    - 委譲ツールまたはその出力に明示的な `childSessionId` がある場合に限り `SubagentSpawn` エッジを生成し、`claude -p` や `codex exec` といった他ハーネスのシェル実行を DSH の子セッションと誤認しない。
+
+7. **Grok Build（`crates/stratum-adapters/src/grok.rs`）**
+   - 開くファイルは `updates.jsonl`、`summary.json`、`subagents/<child>/meta.json` の 3 種類に限る。同じディレクトリにあるシステムプロンプト、プロンプト文脈、会話履歴、イベントログは開かず、`sessions/` の外にあるファイルも開かない。
+   - 保存するのは、ユーザー入力、思考、応答、ツール呼び出しとその最終結果、ターンの終了、圧縮の印だけである。フックの記録と未知の種類のレコードは破棄し、プロンプトの前に置かれた `<system-reminder>` ブロックも取り除く。
+   - `summary.json` からは作業ディレクトリ、モデル、タイトル、セッションの種類、ブランチ、作成時刻だけを、`meta.json` からは親子のセッション ID だけを取り出す。
+   - 16 MiB を超えるレコードは読み飛ばす。`~/.grok` より下のディレクトリにシンボリックリンクが含まれるパスは拒否する。
 
 ## Hugging Face データセットのインポートとエクスポート
 
@@ -205,7 +212,7 @@ Tauri IPC と CLI ブリッジは同じエクスポート処理を使う。既�
   - `"type": "api-request-blob"` のオブジェクトからは `"message"` を削除する。
   - `session_owner.` で始まるキー、`api_request_route.credential`、`api_request_blob.message`、`credential`、`credentialid`、`credential_id`、`authorization`、`signature`、および機密情報正規表現に一致するキーを削除する。
 - **`[REDACTED]` へ置換するキー**：
-  - `apikey`、`api_key`、`token`、`authtoken`、`accesstoken`、`refreshtoken`、`secret`、`secret_key`、`secretkey`、`clientsecret`、`password`、`passwd`、`private_key`、および `_api_key`、`_token`、`_password`、`_secret`、`_secret_access_key` で終わるキーの値を `"[REDACTED]"` へ置換する。
+  - `apikey`、`api_key`、`token`、`authtoken`、`accesstoken`、`refreshtoken`、`secret`、`secret_key`、`secretkey`、`clientsecret`、`password`、`passwd`、`private_key`、および `_api_key`、`_token`、`_password`、`_secret`、`_secret_access_key`、`cookie`、`cookies` で終わるキーの値を `"[REDACTED]"` へ置換する。
 - **文字列内に埋め込まれた JSON**：`{`、`[`、`"` で始まる文字列値（JSON 文字列化されたツール引数など）は一度デコードして再帰的にサニタイズしてから再シリアライズするため、JSON 構文を壊さずに内側の機密値を伏字化できる。入れ子のデコードには、上限表の深さと文字列ごとの構造上限を適用する。どちらかを超える文字列は、上限なしでデコードせずに `[REDACTED]` へ置き換える。
 
 ### 平文テキストの伏字化
@@ -214,7 +221,9 @@ Tauri IPC と CLI ブリッジは同じエクスポート処理を使う。既�
 
 - 設定代入と CLI オプション：`<prefix>_api_key`、`token`（`access_`、`refresh_`、`auth_`、`private_` 付きを含む）、`password`、`passwd`、`secret`、`secret_key`、`secret_access_key`、`credential`、`credential_id`、`authorization` に続く `:` または `=` の値、および `--api-key`、`--password`、`--token`、`--secret` の引数。
 - `Bearer <token>` 形式の認証ヘッダ。
-- 主要サービスのトークン接頭辞：`sk-`、`rk-`、`key-`、`glpat-`、`hf_`、`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、`github_pat_`、`xox[baprs]-`、`AKIA[A-Z0-9]{16}`、`AIza...`、および 3 セグメント JWT（`eyJ...`）。
+- Cookie：`Cookie` と `Set-Cookie` ヘッダのすべての組、`cookie` で終わる名前への代入値、`--cookie` と curl の `-b name=value` の値、および `"name": "Cookie"` と記録されたヘッダの値。
+- URL 内の認証情報：すべてのスキームの `user:password@` と、`http` および `https` の `token@`。スキームとホストは残す。
+- 主要サービスのトークン接頭辞：`xai-`、`sk-`、`rk-`、`key-`、`glpat-`、`hf_`、`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、`github_pat_`、`xox[baprs]-`、`AKIA[A-Z0-9]{16}`、`AIza...`、および 3 セグメント JWT（`eyJ...`）。
 - 複数行の PEM 秘密鍵ブロック（`-----BEGIN ... PRIVATE KEY-----` から `-----END ... PRIVATE KEY-----`）。
 
 ### エクスポート時のホームパス伏字化

@@ -1,0 +1,13 @@
+{
+  "info": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "cwd": "/Users/fixture/demo"
+  },
+  "created_at": "2026-01-02T03:04:06.000000Z",
+  "current_model_id": "grok-fixture",
+  "generated_title": "Review the parser",
+  "session_kind": "headless",
+  "git_remotes": [
+    "https://bot:opaquevalue@example.com/demo.git"
+  ]
+}

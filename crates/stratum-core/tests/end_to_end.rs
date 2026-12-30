@@ -75,6 +75,8 @@ fn end_to_end() -> Result<()> {
             ".pi/agent/sessions/demo/pi-session.jsonl",
         ),
         ("mini_swe/v2.traj.json", ".mini-swe-agent/v2.traj.json"),
+        ("grok/updates.jsonl", ".grok/sessions/%2FUsers%2Ffixture%2Fdemo/00000000-0000-4000-8000-0000000000aa/updates.jsonl"),
+        ("grok/summary.json", ".grok/sessions/%2FUsers%2Ffixture%2Fdemo/00000000-0000-4000-8000-0000000000aa/summary.json"),
     ] {
         let path = Path::new(dest);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -110,8 +112,8 @@ fn end_to_end() -> Result<()> {
     let adapters = registry();
     let sync = store.discover_and_sync(&adapters, false, |_| {});
     assert!(sync.errors.is_empty(), "{:?}", sync.errors);
-    assert_eq!(sync.updated, 7);
-    assert_eq!(store.discover_and_sync(&adapters, false, |_| {}).skipped, 7);
+    assert_eq!(sync.updated, 8);
+    assert_eq!(store.discover_and_sync(&adapters, false, |_| {}).skipped, 8);
     let local = store.list_sessions(&SessionFilter::default())?;
     for adapter in &adapters {
         assert!(local
@@ -171,7 +173,7 @@ fn end_to_end() -> Result<()> {
         .map(|s| reader.session_for_export(&s.id))
         .collect::<Result<Vec<_>>>()?;
     let output = Path::new("sanitized.jsonl");
-    assert_eq!(export_dataset(&all, output, true)?.exported, 18);
+    assert_eq!(export_dataset(&all, output, true)?.exported, 19);
     let encoded = fs::read_to_string(output)?;
     for secret in [
         "opaquevalue",
@@ -184,7 +186,7 @@ fn end_to_end() -> Result<()> {
     assert!(encoded.contains("~/demo"));
     let (again, rows) = import_dataset(&["sanitized.jsonl".into()], Some("roundtrip"))?;
     assert!(again.errors.is_empty(), "{:?}", again.errors);
-    assert_eq!(again.imported, 18);
+    assert_eq!(again.imported, 19);
     assert!(rows
         .iter()
         .any(|s| s.summary.model.as_deref() == Some("sample-model")

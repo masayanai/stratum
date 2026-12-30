@@ -56,7 +56,11 @@ fn configure(db: &Connection, reader: bool) -> Result<()> {
 }
 
 /// Upstream Stratum defined v5 and v6. This fork's own v5 and v6 became v7 and v8.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
+
+/// Raise this when `redact` learns to mask more, so that every index rereads the
+/// local logs once. The masking rules are not part of the schema.
+const MASKING_REVISION: i64 = 1;
 
 fn supported_version(db: &Connection) -> Result<i64> {
     let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -169,9 +173,24 @@ impl Store {
         if missing("SELECT 1 FROM sqlite_schema WHERE name='launchers'")? {
             tx.execute_batch(include_str!("v8.sql"))?;
         }
-        // Each step sets its own number, but the last one to run may not be v8.
+        if missing("SELECT 1 FROM pragma_table_info('launchers') WHERE name='projects'")? {
+            tx.execute_batch(include_str!("v9.sql"))?;
+        }
+        // Each step sets its own number, but the last one to run may not be v9.
         if supported_version(&tx)? != SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        if tx.execute(
+            "INSERT OR IGNORE INTO masking(revision) VALUES(?)",
+            [MASKING_REVISION],
+        )? > 0
+        {
+            // Rows stored under older rules can hold credentials. Clearing the
+            // file identity prevents the next scan from treating logs as appends.
+            tx.execute_batch(
+                "UPDATE sources SET modified_ns=-1, file_id=0 WHERE path IN (
+                    SELECT source_path FROM sessions WHERE source_kind='local');",
+            )?;
         }
         if version < 4 {
             // Resolution needs the current schema, so it follows every migration.
@@ -229,9 +248,9 @@ mod migration_locks {
         let db = Connection::open_in_memory()?;
         // Do not let rusqlite's default timeout mask a missing or late setup.
         db.busy_timeout(Duration::ZERO)?;
-        db.execute_batch("PRAGMA user_version = 9; PRAGMA cache_size = -123;")?;
+        db.execute_batch("PRAGMA user_version = 10; PRAGMA cache_size = -123;")?;
         let error = configure(&db, false).unwrap_err();
-        assert_eq!(error.to_string(), "unsupported index version 9");
+        assert_eq!(error.to_string(), "unsupported index version 10");
         let timeout: u32 = db.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         let cache: i32 = db.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
         assert_eq!(timeout, 5000);
@@ -244,7 +263,7 @@ mod migration_locks {
         use std::sync::{mpsc, Barrier};
 
         let dir = tempfile::tempdir()?;
-        for version in [0, 9, -1] {
+        for version in [0, 10, -1] {
             let path = dir.path().join(format!("contended-{version}.db"));
             let mut writer = Connection::open(&path)?;
             writer.execute_batch(
@@ -292,7 +311,7 @@ mod migration_locks {
                 Ok(())
             })?;
             let actual: i32 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(actual, if version == 0 { 8 } else { version });
+            assert_eq!(actual, if version == 0 { 9 } else { version });
             if version != 0 {
                 let sql: String =
                     writer.query_one("SELECT sql FROM sqlite_schema", [], |r| r.get(0))?;
@@ -305,7 +324,7 @@ mod migration_locks {
     #[test]
     fn version_committed_after_preflight_prevents_wal_and_ddl() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [9, -1] {
+        for version in [10, -1] {
             let path = dir.path().join(format!("race-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             other.pragma_update(None, "user_version", version)?;
@@ -338,7 +357,7 @@ mod migration_locks {
     #[test]
     fn version_committed_after_wal_is_rejected_before_schema_ddl() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [9, -1] {
+        for version in [10, -1] {
             let path = dir.path().join(format!("after-wal-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             let schema = Store::prepare_schema(&mut db)?;
@@ -366,7 +385,7 @@ mod migration_locks {
     #[test]
     fn competing_writer_is_locked_out_until_wal_switch_finishes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [9, -1] {
+        for version in [10, -1] {
             let path = dir.path().join(format!("locked-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             let mut switch = prepare_wal(&mut db)?.expect("rollback journal needs WAL");
@@ -415,6 +434,34 @@ fn reader_and_writer_allow_five_seconds_for_contention() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn index_and_its_directory_are_private_to_their_owner() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("app");
+    let path = directory.join("stratum.sqlite3");
+    let files = ["", "-wal", "-shm", ".lock"].map(|end| format!("{}{end}", path.display()));
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+    // The first round creates everything. The second finds an index from a
+    // version that left the modes to the umask.
+    for _ in 0..2 {
+        let _lock = lock_index(&path)?;
+        let store = Store::open(&path)?;
+        assert_eq!(mode(&directory)?, 0o700);
+        for file in &files {
+            assert_eq!(mode(Path::new(file))?, 0o600, "{file}");
+        }
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        for file in &files {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+        }
+        drop(store);
+    }
+    Ok(())
+}
+
 #[test]
 fn migrates_populated_v0_in_place() -> Result<()> {
     use stratum_types::*;
@@ -451,7 +498,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
         let db = &store.db;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            8
+            9
         );
         assert_eq!(
             db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
@@ -531,8 +578,14 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
          ALTER TABLE invocations DROP COLUMN uncounted;
          PRAGMA user_version = 6;";
     let to_v4 = "DROP TABLE hf_redactions; PRAGMA user_version = 4;";
-    for steps in [&[to_v7][..], &[to_v7, to_v6], &[to_v7, to_v6, to_v4]] {
-        let path = root.join(format!("index-{}.sqlite", steps.len()));
+    let to_v8 = "ALTER TABLE launchers DROP COLUMN projects; PRAGMA user_version = 8;";
+    for steps in [
+        &[to_v8][..],
+        &[to_v7],
+        &[to_v7, to_v6],
+        &[to_v7, to_v6, to_v4],
+    ] {
+        let path = root.join(format!("index-{}.sqlite", steps.concat().len()));
         let mut store = Store::open(&path)?;
         for (adapter, log, text) in &logs {
             std::fs::write(log, text)?;
@@ -557,6 +610,62 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
             assert!(count < 9, "{}", log.display());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn indexes_masked_under_older_rules_are_masked_again() -> Result<()> {
+    use stratum_adapters::codex::Codex;
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("rollout-main.jsonl");
+    let prompt = "https://me:hidden1@example.com xai-hidden2345 Cookie: sid=hidden3";
+    std::fs::write(
+        &log,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":"main"}}),
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"text":prompt}]}}),
+        ),
+    )?;
+    let adapter = Codex(dir.path().into());
+    let path = dir.path().join("index.sqlite");
+    let mut store = Store::open(&path)?;
+    store.sync_file(&adapter, &log, false)?;
+    let leaks = |store: &Store| -> Result<[bool; 3]> {
+        Ok(store.db.query_row(
+            "SELECT (SELECT count(*)>0 FROM events WHERE preview LIKE '%hidden%'),
+                (SELECT count(*)>0 FROM sessions WHERE summary LIKE '%hidden%'),
+                (SELECT count(*)>0 FROM search WHERE body LIKE '%hidden%')",
+            [],
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+        )?)
+    };
+    assert_eq!(leaks(&store)?, [false; 3]);
+    store.db.execute_batch(&format!(
+        "UPDATE events SET preview=json_set(preview,'$.content','{prompt}');
+         UPDATE sessions SET summary=json_set(summary,'$.title','{prompt}');
+         UPDATE search SET body='{prompt}';"
+    ))?;
+    // An index that already knows the current rules is left alone.
+    drop(store);
+    let mut store = Store::open(&path)?;
+    store.sync_file(&adapter, &log, false)?;
+    assert_eq!(leaks(&store)?, [true; 3]);
+    store.db.execute_batch("DROP TABLE masking;")?;
+    let stamp = |store: &Store| -> Result<i64> {
+        Ok(store
+            .db
+            .query_row("SELECT modified_ns FROM sources", [], |r| r.get(0))?)
+    };
+    drop(store);
+    let mut store = Store::open(&path)?;
+    assert_eq!(stamp(&store)?, -1);
+    store.sync_file(&adapter, &log, false)?;
+    assert_eq!(leaks(&store)?, [false; 3]);
+    // The next start does not reread the log.
+    drop(store);
+    assert_ne!(stamp(&Store::open(&path)?)?, -1);
     Ok(())
 }
 

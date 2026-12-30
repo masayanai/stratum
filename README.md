@@ -8,7 +8,7 @@ Stratum is a local desktop application built with Rust and Tauri v2 for reasonin
 
 ## Supported Harnesses and Datasets
 
-Stratum automatically discovers and watches local logs from six coding-agent harnesses, alongside local Hugging Face-compatible datasets.
+Stratum automatically discovers and watches local logs from seven coding-agent harnesses, alongside local Hugging Face-compatible datasets.
 
 | Source | Auto-Discovered Locations | Format & Ingestion Mode |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ Stratum automatically discovers and watches local logs from six coding-agent har
 | **Pi Coding Agent** | `~/.pi/agent/sessions/**/*.jsonl` | Append-only v3 JSONL |
 | **mini-swe-agent** | `<data_dir>/mini-swe-agent/**/*.traj.json`, `~/.mini-swe-agent/**/*.traj.json` | v1 & v2 snapshot JSON |
 | **DeepSeek Harness** | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | Streaming Zstandard v3 JSONL |
+| **Grok Build** | `~/.grok/sessions/<project>/<session>/updates.jsonl` | Append-only JSONL |
 | **Hugging Face Datasets** | Drag-and-drop or manual import (plus bundled 10-trace SWE sample) | `.jsonl`, `.json`, `.jsonl.gz`, `.json.gz`, `.jsonl.zst`, `.json.zst`, `.parquet` |
 
 `<data_dir>` resolves to `$XDG_DATA_HOME` (when absolute) and `~/.local/share` on macOS and Linux, and adds `%LOCALAPPDATA%` and `%APPDATA%` on Windows. Home directory resolution uses `$HOME` on Unix and `%USERPROFILE%` (or `%HOMEDRIVE%%HOMEPATH%`) on Windows. See [docs/harnesses-and-datasets.md](docs/harnesses-and-datasets.md) for full path rules, supported dataset schemas, and secret redaction details.
@@ -25,7 +26,7 @@ Stratum automatically discovers and watches local logs from six coding-agent har
 ## Key Features
 
 - **Reasoning-First Trace View**: Groups turns into virtualized episodes with a timeline scrubber, anomaly markers, step filters (`All steps`, `Reasoning`, `Edits`, `Shell`, `Subagents`, `Errors`), collapsible read/search runs, live auto-follow for active sessions, and an on-demand Inspector (`Output`, `Diff`, `Arguments`, `JSON` tabs) that loads full unclipped payloads lazily.
-- **Native and Cross-Harness Lineage Waterfall**: Connects native subagent spawns, OpenCode/Pi forks, and headless CLI invocations (`codex exec`, `claude -p`, `opencode run`, `pi -p`/`--mode json`, `dsh --profile headless`, directly or through a shell script or wrapper command) across harnesses, with inline child-trajectory peeking and match confidence evidence.
+- **Native and Cross-Harness Lineage Waterfall**: Connects native subagent spawns, OpenCode/Pi forks, and headless CLI invocations (`codex exec`, `claude -p`, `opencode run`, `pi -p`/`--mode json`, `dsh --profile headless`, `grok -p`/`--prompt-file`, directly or through a shell script or wrapper command) across harnesses, with inline child-trajectory peeking and match confidence evidence.
 - **Project Filter**: Groups sessions by normalized working directory across Unix, Windows drive, and UNC paths, showing session counts, error counts, and a `No folder` bucket.
 - **Cohort Analytics and Clustering**: Computes full-cohort model distributions, evaluation rewards, and pass rates over all matching sessions, and runs precomputed 64-permutation MinHash + sparse TF-IDF cosine similarity (top 96 terms) with PAM medoid clustering, cognitive phase breakdowns (7 phases), tool error rates, and behavioral anomaly detection (5 warning kinds) over the 1,000 most recent matches.
 - **Localization and Theme**: Full English (`EN`) and Japanese (`日本語`) interface with automatic system locale detection, plus `Light`, `Dark`, and `System` appearance modes synchronized with the native desktop window frame.
@@ -57,7 +58,7 @@ Stratum runs natively on **macOS** (`.app` / `.dmg`), **Windows 10/11** (`.exe` 
 | **Windows** | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` |
 | **Linux** | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3` (fallback `~/.local/share/io.github.masayanai.stratum/stratum.sqlite3`) |
 
-Stratum upgrades the SQLite index in place up to schema `user_version = 8` on launch. Schema v5 introduced trigram search. Schema v6 adds a one-time, resumable cleanup that redacts legacy Hugging Face imports and rewrites unsafe identities to stable v2 pseudonyms before readers or CLI RPC can access them. Schemas v7 and v8 store how agents launch each other, and reread local logs once.
+Stratum upgrades the SQLite index in place up to schema `user_version = 9` on launch. Schema v5 introduced trigram search. Schema v6 adds a one-time, resumable cleanup that redacts legacy Hugging Face imports and rewrites unsafe identities to stable v2 pseudonyms before readers or CLI RPC can access them. Schemas v7 to v9 store how agents launch each other, and reread local logs once.
 
 The desktop secures the application directory and index before opening SQLite. On Unix, it requires a `0700` directory and regular, single-link `0600` index, lock, journal, and WAL sidecar files; on Windows, it validates the current user's LocalAppData ACL. A single-instance lock is held for the desktop lifetime. The local index stores session prompts, tool outputs, and imported datasets; treat it as sensitive local data.
 
@@ -184,4 +185,4 @@ Stratum is licensed under the **GNU Affero General Public License v3.0** (`AGPL-
 
 ## Trademarks
 
-Stratum is an independent open-source project and is not affiliated with, endorsed by, or sponsored by OpenAI, Anthropic, Anomaly/OpenCode, Earendil Works, Princeton/SWE-agent, DeepSeek, or Hugging Face. All product names, logos, and brands displayed in the interface are the property of their respective owners and are used solely to identify compatible trajectory formats and harnesses.
+Stratum is an independent open-source project and is not affiliated with, endorsed by, or sponsored by OpenAI, Anthropic, Anomaly/OpenCode, Earendil Works, Princeton/SWE-agent, DeepSeek, xAI, or Hugging Face. All product names, logos, and brands displayed in the interface are the property of their respective owners and are used solely to identify compatible trajectory formats and harnesses.

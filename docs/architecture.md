@@ -10,9 +10,9 @@ Stratum separates trajectory data contracts, format adapters, behavioral analyti
 stratum/
 ├── crates/
 │   ├── stratum-types/      # Shared trajectory model, IPC/analytics/ingest traits, path normalization, shell spawn parser
-│   ├── stratum-adapters/   # 6 local harness adapters, Hugging Face dataset import/export, secret redaction
+│   ├── stratum-adapters/   # 7 local harness adapters, Hugging Face dataset import/export, secret redaction
 │   ├── stratum-analytics/  # Pure-Rust phases, anomalies, MinHash/TF-IDF similarity, PAM clustering, narrative digests
-│   ├── stratum-core/       # SQLite WAL v8 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
+│   ├── stratum-core/       # SQLite WAL v9 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
 │   └── stratum-cli/        # Authenticated loopback RPC client with JSON/JSONL/table output
 ├── src-tauri/              # Tauri v2 desktop binary (13 async IPC commands, CLI bridge, window & event wiring)
 ├── ui/                     # React 19 + TypeScript + Vite frontend with @tanstack/react-virtual
@@ -24,13 +24,13 @@ stratum/
 | Crate | Dependencies | Responsibility |
 | --- | --- | --- |
 | `stratum-types` | `serde`, `serde_json`, `anyhow`, `shell-words` | Canonical wire structs (`SessionSummary`, `TrajectoryEvent`, `LineageEdge`, `SessionFilter`, `SessionProfile`), `HarnessAdapter` and `Analytics` traits, cross-platform `home_dir`/`project_key`/`normalize_cwd`, and non-executing `SpawnHint::from_shell`. |
-| `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `parquet-format-safe`, `zstd`, `flate2`, `regex`, `time`, `sha2`, `tempfile`, `libc` (Unix), `windows-sys` (Windows) | Auto-discovery and parsing for 6 local harnesses, bounded HF dataset import, private atomic export, bundled SWE sample (`include_bytes!`), v2 import identities, and pre-index/pre-export secret redaction. |
+| `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `parquet-format-safe`, `zstd`, `flate2`, `regex`, `time`, `sha2`, `tempfile`, `libc` (Unix), `windows-sys` (Windows) | Auto-discovery and parsing for 7 local harnesses, bounded HF dataset import, private atomic export, bundled SWE sample (`include_bytes!`), v2 import identities, and pre-index/pre-export secret redaction. |
 | `stratum-analytics` | `stratum-types` (pure `std`) | 7-phase cognitive classifier, 5 behavioral anomaly detectors, 64-permutation MinHash + sparse TF-IDF cosine engine, medoid clustering, and English digest/TTS generator. |
-| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v8 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
+| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v9 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
 | `stratum-cli` | `stratum-types`, `clap`, `serde`, `serde_json`, `dirs`, `ureq` | Argument validation, private discovery-state checks, authenticated loopback RPC, absolute desktop-local path conversion, JSON/JSONL/table rendering, and stable exit codes. |
 | `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2, `hyper`, `tokio`, `getrandom`, `subtle` | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 13 IPC handlers, the opt-in CLI bridge, and live `stratum://session-updated` emission. |
 
-## SQLite WAL Schema (v8) and Query Engine
+## SQLite WAL Schema (v9) and Query Engine
 
 `stratum-core` stores the index in a single bundled SQLite 3.55.0 file. The migration test asserts that the SQLite runtime matches the bundled headers and is at least 3.54.0. Connections are configured with:
 
@@ -55,14 +55,15 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `payloads` | Lazy full `EventFullPayload` rows (`output`, `diff`, `arguments`, `raw`) referenced via `events(pk) ON DELETE CASCADE`, fetched on demand by `get_event_full_payload`. |
 | `edges` | Explicit native/fork lineage edges keyed by `(owner, parent_id, child_id)` so child logs can record links before their parent arrives. |
 | `invocations` | Candidate subagent and headless shell calls (`parent_id`, `event_index`, `call_id`, `target`, `native`, `cwd`, `model`, `start_ms`, `end_ms`, `captured`, resolved `edge`). An `AFTER DELETE` trigger clears resolved edges when a child session is deleted. |
-| `launchers` | Which harness or other script a shell script starts, learned from transcripts that write the script (`name`, `target`, `runs`), and which scripts a shell call runs (`event_index`, `runs`). Only masked file names are stored, never script text. |
+| `launchers` | Which harness or other script a shell script starts, learned from transcripts that write the script (`name`, `target`, `runs`), and which scripts a shell call runs (`event_index`, `runs`). `projects` lists the project directories that a script itself names. Only masked file names and directories are stored, never script text. |
 | `lineage` (VIEW) | `UNION ALL` of `edges` and resolved `invocations`. |
 | `search` (FTS5) | `trigram remove_diacritics 1` full-text index over normalized bodies, including full stored text beyond event previews. Positive `rowid` values correspond to `events.pk`; negative `rowid` values (`-sessions.pk`) index session metadata (`id`, `title`, `cwd`, `model`, `dataset_name`). `AFTER DELETE` triggers clean up entries automatically. Terms with fewer than three tokenizer-significant characters use `instr` substring predicates instead of FTS. |
 | `session_analytics` | Precomputed `profile` (`SessionProfile`) and `insights` (`TrajectoryInsights`) keyed by `sessions(pk)`, with partial index `pending_profiles` (`WHERE profile IS NULL`) for incremental migration backfill. |
 | `database_cursors` | Per-session `(updated_ms, fingerprint)` revision cursors keyed by `sessions(pk)` for incremental SQLite sources (`opencode.db`). |
+| `masking` | Which revisions of the masking rules this index was opened with (`revision`). When the rules cover more, all local logs are reread once, whatever the schema version. Rows whose log no longer exists keep their old text. |
 | `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
 
-### In-Place Migrations (v0 to v8)
+### In-Place Migrations (v0 to v9)
 
 `Store::open` upgrades existing databases inside an `IMMEDIATE` transaction without re-scanning unaffected logs:
 
@@ -74,8 +75,9 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 6. **v5 -> v6**: Creates `hf_redactions` and preflights every imported legacy HF session before commit. `cleaned_native_id` derives each candidate destination from the original persisted key before any in-place scrubbing. Preflight then redacts the summary, reserves every old-to-new identity mapping, and rejects duplicate destinations and unrelated owners.
 7. **v6 -> v7**: Adds `invocations.continues` and `invocations.uncounted`, and rereads all local logs once on the next sync, because the rules for what counts as a spawn changed. Sessions whose log files no longer exist keep their old rows.
 8. **v7 -> v8**: Adds the `launchers` table and `invocations.wrapped`, `projects`, `task` and `pending`, and rereads all local logs once more. An index that skips v7 is still reread only once.
+9. **v8 -> v9**: Adds `launchers.projects` and rereads all local logs once more to find the calls and scripts that start Grok. An index that skips v7 or v8 is still reread only once.
 
-Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, keeps its launch data, and is not reread if it already had both fork steps.
+Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, and keeps its launch data.
 
 After the schema transaction commits, cleanup resumes in transactions of up to 16 sessions. Each rewrite loads the complete session, remaps old lineage keys, redacts summaries, events, lazy payloads and raw JSON, restores clipped text before scrubbing, then rebuilds bounded previews, FTS rows and cached analytics under the reserved v2 identity. Incoming and outgoing lineage references move with renamed IDs. Readers are refused until the queue is empty, so interrupted upgrades resume without exposing partially cleaned legacy data.
 
@@ -139,15 +141,16 @@ For `opencode.db`, `OpenCodeAdapter` supplies a `DatabaseReader` instead of a by
 
 Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headless`, `fork`) without ever executing shell commands or reading referenced files.
 
-1. **Native & Explicit Edges**: Adapters emit `parent_session_id` and explicit `LineageEdge` records (e.g., Codex `thread_spawn`/`forked_from_id`, Claude Code subagent transcripts, OpenCode `parent_id`/`fork_session_id`, Pi `parentSession`, DSH explicit `childSessionId`).
+1. **Native & Explicit Edges**: Adapters emit `parent_session_id` and explicit `LineageEdge` records (e.g., Codex `thread_spawn`/`forked_from_id`, Claude Code subagent transcripts, OpenCode `parent_id`/`fork_session_id`, Pi `parentSession`, DSH explicit `childSessionId`, Grok `subagents/*/meta.json` and the subagent ID in a spawn result).
 2. **Shell Headless Spawn Detection (`stratum-types/src/spawn.rs`)**: Splits shell segments outside quotes, strips comments, here-documents, assignments and programs such as `env`, `timeout`, `nohup` and `nice`, unwraps `sh`/`bash`/`zsh -c`, tracks `cd` and `-C`/`--cd`/`--cwd`/`--dir`, normalizes Windows paths and `.exe` suffixes, and recognizes:
    - `codex exec`
    - `claude -p` / `claude --print`
    - `opencode run`
    - `pi -p` / `pi --print` / `pi --mode json`
    - `dsh --profile headless`
+   - `grok -p` / `grok --single` / `grok --prompt-file` / `grok --prompt-json`
 
-   Commands that only print help or a version are ignored. Session flags follow each CLI: `-s` names a session for `opencode run` but selects a sandbox for `codex exec`.
+   Commands that only print help or a version are ignored. Session flags follow each CLI: `-s` names a session for `opencode run` but selects a sandbox for `codex exec`. For `grok`, `-s` names a new session.
 
    A launch can also be **wrapped**: passed as arguments to another command (`dispatch reviewer codex exec ...`), or made by a shell script that a transcript wrote with a here-document or a file-writing tool. A script may call one other script. Script files are never opened.
 3. **Output Capture & Resolution (`stratum-core/src/lineage.rs`)**: Tool results for recorded invocations are scanned for `agent_id`, `session_id`/`thread_id`, and `rollout-*.jsonl` paths. Resolution runs bidirectionally on every commit batch in strict priority order:
@@ -155,7 +158,7 @@ Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headles
    - **Claude `fork-context-ref` (`confidence = 1.0`)**: Unique child session matching `parent_id` and the spawning `Agent`/`Task` message UUID.
    - **Heuristic match (`0.95` with matching model, `0.75` without)**: Local root session (`parent_id IS NULL`) of the target harness with identical normalized `cwd` and `started_at_ms` within `[start - 5s, end + 30s]`. Tied top scores are treated as ambiguous and left unresolved.
    - **Codex task name (`confidence = 1.0`)**: The last part of a child's `agent_path` matches the `task_name` of its parent's latest earlier `spawn_agent` call.
-   - **Wrapped launch (`confidence = 0.6`)** (`stratum-core/src/wrappers.rs`): For children without a stronger link. The time window is the same, but instead of an identical `cwd`, the child must share a project directory (two levels below a home or mount directory) with the call's `cwd` or a path in its command. If calls from more than one session qualify, no link is made. Otherwise the nearest earlier call is used. Each call links at most one child, and these links do not change `subagent_count`. A printed session ID raises the confidence to `1.0`.
+   - **Wrapped launch (`confidence = 0.6`)** (`stratum-core/src/wrappers.rs`): For children without a stronger link. The time window is the same, but instead of an identical `cwd`, the child must share a project directory (two levels below a home or mount directory) with the call's `cwd` or a path in its command. A project named inside a script counts too, if the same session wrote that script. If calls from more than one session qualify, no link is made. Otherwise the nearest earlier call is used. Each call links at most one child, and these links do not change `subagent_count`. A printed session ID raises the confidence to `1.0`.
 
 `get_lineage_tree` traverses connected sessions via a recursive CTE (`UNION` deduplicates cycles) and selects the highest-confidence edge per `(parent_id, child_id)` pair.
 
@@ -187,7 +190,7 @@ Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headles
 | `get_cli_status` | Read | Reports the saved CLI preference, running endpoint, protocol version, and bridge error without exposing the token to the frontend. |
 | `set_cli_enabled` | Write | Enables or disables the loopback bridge and persists the preference; enabling publishes fresh discovery state. |
 | `rotate_cli_token` | Write | Atomically replaces the token and discovery state on the same running endpoint. |
-| `discover_and_sync` | Write | Scans all 6 local adapters (`forceFull?`), resolves lineage, backfills pending analytics, emits `stratum://session-updated`. |
+| `discover_and_sync` | Write | Scans all 7 local adapters (`forceFull?`), resolves lineage, backfills pending analytics, emits `stratum://session-updated`. |
 | `list_sessions` | Read | Paginated session list (`limit` default 100, max 1000) with FTS5, harness, source, dataset, model, project, status, root, error, and subagent filters. |
 | `list_projects` | Read | Aggregates normalized `cwd` groups (`ProjectSummary[]`) applying all active filters except `project`. |
 | `get_session_detail` | Read | Returns `summary`, bounded `events`, `lineage`, and `insights` (including top 5 similar sessions from 150 recent peers). |

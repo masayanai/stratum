@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS sources (
     next_offset INTEGER NOT NULL
 );
 
+-- The masking rules under which the local sessions were stored.
+CREATE TABLE IF NOT EXISTS masking (revision INTEGER PRIMARY KEY);
+
 CREATE INDEX IF NOT EXISTS by_modified ON sources(modified_ns DESC);
 CREATE TABLE IF NOT EXISTS sessions (
     pk INTEGER PRIMARY KEY,

@@ -107,7 +107,9 @@ pub(crate) fn record(
             let out = payload.output.as_deref().unwrap_or(output_preview);
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
-            let failed = s.harness == HarnessKind::ClaudeCode && native && *is_error;
+            let failed = native
+                && *is_error
+                && matches!(s.harness, HarnessKind::ClaudeCode | HarnessKind::Grok);
             let printed = || AGENT_ID.captures(out).filter(|_| native);
             let captured = agent
                 .map(str::to_owned)
@@ -120,7 +122,7 @@ pub(crate) fn record(
                 let id = SESSION_ID.captures(out).map(|c| c[1].to_owned());
                 id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
             });
-            // Claude reports the agent ID of every child it starts. An error
+            // Claude and Grok report the ID of every child they start. An error
             // without one normally means the call was denied or invalid. Keep
             // the row: a fork can still prove otherwise, before or after this.
             if failed && captured.is_none() {

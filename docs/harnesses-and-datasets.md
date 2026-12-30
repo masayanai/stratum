@@ -2,7 +2,7 @@
 
 **English** | [日本語](harnesses-and-datasets.ja.md)
 
-Stratum discovers local session logs across six AI coding-agent harnesses on macOS, Windows, and Linux, and imports or exports Hugging Face-compatible trajectory datasets. Every adapter filters out symlinks and credential files during discovery and redacts secrets before data enters the SQLite index or an exported file.
+Stratum discovers local session logs across seven AI coding-agent harnesses on macOS, Windows, and Linux, and imports or exports Hugging Face-compatible trajectory datasets. Every adapter filters out symlinks and credential files during discovery and redacts secrets before data enters the SQLite index or an exported file.
 
 ## Home Directory and Data Root Resolution
 
@@ -26,6 +26,7 @@ All adapters resolve user directories through `stratum_types::home_dir()` and `s
 | **Pi Coding Agent** | `pi:` | `~/.pi/agent/sessions/**/*.jsonl` | `%USERPROFILE%\.pi\agent\sessions\**\*.jsonl` | Append-only v3 JSONL |
 | **mini-swe-agent** | `mini_swe_agent:` | `$XDG_DATA_HOME/mini-swe-agent/**/*.traj.json`<br>`~/.local/share/mini-swe-agent/**/*.traj.json`<br>`~/.mini-swe-agent/**/*.traj.json` | `%LOCALAPPDATA%\mini-swe-agent\**\*.traj.json`<br>`%APPDATA%\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.local\share\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.mini-swe-agent\**\*.traj.json` | Snapshot JSON |
 | **DeepSeek Harness** | `dsh:` | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | `%USERPROFILE%\.dsh\sessions\**\session.v3.jsonl.zstd` | Snapshot Zstd v3 JSONL |
+| **Grok Build** | `grok:` | `~/.grok/sessions/<project>/<session>/updates.jsonl` | `%USERPROFILE%\.grok\sessions\<project>\<session>\updates.jsonl` | Append-only JSONL |
 
 Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`) monitor the exact same directories.
 
@@ -61,6 +62,12 @@ Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`
    - Streams Zstandard-compressed v3 JSONL (`session.v3.jsonl.zstd`), tolerating multiline JSON objects, concatenated zstd frames without intervening newlines, and incomplete trailing frames from active writers.
    - Maps `user/message`, `system/message`, `assistant/message` (including `reasoning-chunks`, `text-chunks`, and `tool-call-chunks`), `tool/call`, `tool/result`, `session/title`, `model/selection`, `session/end`, `session/error`, and approval/retry/inbox state events.
    - Emits exact `SubagentSpawn` edges when a delegation call or its result contains an explicit `childSessionId` (without misclassifying foreign shell calls such as `claude -p` or `codex exec` as DSH children).
+
+7. **Grok Build (`crates/stratum-adapters/src/grok.rs`)**
+   - Opens only three kinds of files: `updates.jsonl`, `summary.json` and `subagents/<child>/meta.json`. The system prompt, prompt context, chat history and event log in the same directory are never opened, and neither is anything outside `sessions/`.
+   - Keeps only user, thought and message chunks, tool calls and their final results, the end of a turn and a marker for compaction. Hook records and unknown record types are dropped, and so are `<system-reminder>` blocks in front of a prompt.
+   - Takes the working directory, model, title, session kind, branch and creation time from `summary.json`, and only the parent and child session IDs from `meta.json`.
+   - Skips records longer than 16 MiB, and refuses a path if any directory below `~/.grok` is a symbolic link.
 
 ## Hugging Face Dataset Import and Export
 
@@ -196,7 +203,7 @@ All redaction logic lives in `crates/stratum-adapters/src/redact.rs` and runs be
   - Objects with `"type": "api-request-blob"` have `"message"` removed.
   - Keys starting with `session_owner.` or matching `api_request_route.credential`, `api_request_blob.message`, `credential`, `credentialid`/`credential_id`, `authorization`, `signature`, or the secret regex are removed.
 - **Masked values (`[REDACTED]`)**:
-  - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `password`, `passwd`, `private_key`, or ending with `_api_key`, `_token`, `_password`, `_secret`, `_secret_access_key` are replaced with `"[REDACTED]"`.
+  - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `password`, `passwd`, `private_key`, or ending with `_api_key`, `_token`, `_password`, `_secret`, `_secret_access_key`, `cookie`, `cookies` are replaced with `"[REDACTED]"`.
 - **Nested JSON strings**: String values beginning with `{`, `[`, or `"` (such as stringified tool arguments) are parsed, sanitized recursively, and re-serialized so escaped secrets inside JSON strings are masked cleanly without breaking JSON syntax. Nested decoding obeys the depth and per-string structural budgets in the limits table; a string that exceeds either boundary becomes `[REDACTED]` rather than being decoded without a bound.
 
 ### Inline Text Redaction (`redact::text`)
@@ -205,7 +212,9 @@ The compiled regex (`SECRETS`) masks the following patterns while preserving ass
 
 - Environment/config assignments and CLI flags: `<prefix>_api_key`, `token` (`access_`/`refresh_`/`auth_`/`private_`), `password`/`passwd`, `secret`/`secret_key`/`secret_access_key`, `credential`/`credential_id`, `authorization` followed by `:` or `=`, and `--api-key`, `--password`, `--token`, `--secret`.
 - `Bearer <token>` headers.
-- Common token prefixes: `sk-`, `rk-`, `key-`, `glpat-`, `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA[A-Z0-9]{16}`, `AIza...`, and three-segment JWTs (`eyJ...`).
+- Cookies: every pair of a `Cookie` or `Set-Cookie` header, values assigned to names ending in `cookie`, the values of `--cookie` and of curl's `-b name=value`, and recorded headers with `"name": "Cookie"`.
+- Credentials in URLs: `user:password@` for any scheme, and `token@` for `http` and `https`. The scheme and host are kept.
+- Common token prefixes: `xai-`, `sk-`, `rk-`, `key-`, `glpat-`, `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA[A-Z0-9]{16}`, `AIza...`, and three-segment JWTs (`eyJ...`).
 - Multi-line PEM blocks (`-----BEGIN ... PRIVATE KEY-----` through `-----END ... PRIVATE KEY-----`).
 
 ### Export Home-Path Scrubbing (`redact::export`)

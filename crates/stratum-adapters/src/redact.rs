@@ -1,13 +1,19 @@
 //! Apply before deriving summaries, previews, search text or lazy payloads.
 use regex::Regex;
 use serde_json::Value;
-use std::{path::Path, sync::LazyLock};
+use std::{borrow::Cow, path::Path, sync::LazyLock};
 
 const MASK: &str = "[REDACTED]";
 
 pub fn is_sensitive(path: &Path) -> bool {
-    contains_secret(&path.to_string_lossy())
-        || path.to_string_lossy().split(['/', '\\']).any(|part| {
+    // Real xAI keys are far longer than a name such as `xai-inference`, which
+    // must not hide a project's logs.
+    let text = path.to_string_lossy();
+    text.split("xai-")
+        .skip(1)
+        .any(|rest| rest.chars().take_while(char::is_ascii_alphanumeric).count() >= 40)
+        || contains_secret(&text.replace("xai-", "-"))
+        || text.split(['/', '\\']).any(|part| {
             let name = part.to_ascii_lowercase();
             [
                 "auth.json",
@@ -33,21 +39,83 @@ static PEM: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn contains_secret(input: &str) -> bool {
-    PEM.is_match(input) || SECRETS.is_match(input)
+    matches!(mask(input), Cow::Owned(_))
 }
 
 // ASCII token boundaries keep searches fast on long multilingual tool output.
-// The first capture retains assignment names and CLI flags, never their values.
+// The first two captures retain names of headers and assignments and CLI flags,
+// never their values. The third keeps quotes balanced.
 static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?ix)
-    ((?-u:\b)(?:[a-z0-9_]+_)?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?|private[_-]?)?token|password|passwd|(?:client[_-]?)?secret|secret_access_key|secret[_-]?key|credential(?:[_-]?id)?|authorization)(?-u:\b)["']?\s*[:=]\s*|--(?:api-key|password|token|secret)\s+)
+    # Cookie headers hold several pairs, so mask through the last one. After an
+    # unquoted `COOKIE=`, the value ends at a space.
+    ((?-u:\b)(?:set-|[a-z0-9_]+_)?cookies?2?\\*["']?\s*(?::\s*\\*["']?|=\s*\\*["']))
+        [^\s=;,"'\\]+=(?:"(?:\\.|[^"\\\r\n])*"|\\+"(?:[^"\\\r\n]|\\+[^"\\\r\n])*\\+"|[^;\r\n"'\\]*)
+        (?:;[\ \t]*[^=;\r\n"'\\]*(?:=(?:"(?:\\.|[^"\\\r\n])*"|\\+"(?:[^"\\\r\n]|\\+[^"\\\r\n])*\\+"|[^;\r\n"'\\]*))?)*
+    |((?-u:\b)(?:[a-z0-9_]+_)?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?|private[_-]?)?token|password|passwd|(?:client[_-]?)?secret|secret_access_key|secret[_-]?key|credential(?:[_-]?id)?|authorization|cookies?)(?-u:\b)["']?\s*[:=]\s*|--(?:api-key|password|token|secret|cookie)\s+)
     (?:"(?:\\.|[^"\\])*"|'[^']*'|(?:(?:bearer|basic)\s+)?["']?[^\s,;}"'&]+)
     |(?-u:\b)bearer\s+[a-z0-9._~+/=-]+
+    # No boundary: an escape such as `\n` or `%3D` can precede the key.
+    |xai-(["']{0,2})[a-z0-9_-]{8,}
     |(?-u:\b)(?:(?:sk-|rk-|key-|glpat-|hf_)[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]+|xox[baprs]-[a-z0-9-]+|AKIA[A-Z0-9]{16}|AIza[a-z0-9_-]{30,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)
         "#,
     ).unwrap()
 });
+
+// Credentials in URLs, between the scheme and the `@` before the host. Slashes
+// can be escaped, as some programs do in JSON. This is a
+// separate search because an unfinished password would otherwise be rescanned
+// after every other match on the same line.
+static URLS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?ix)
+    # A password may contain an unescaped `@`, and in database URLs also a `/`.
+    # Excluding `?` there keeps a port apart from an `@` in the query.
+    ((?:postgres|mysql|mariadb|mongodb|redis|amqp)[a-z0-9+]*:\\*/\\*/)[^\s:/"'`<>\\]*:[^\s?"'`<>\\]*(@)
+    |(:\\*/\\*/)[^\s:/"'`<>\\]*:[^\s/"'`<>\\]*(@)
+    # Git hosts accept a token alone in place of the user name.
+    |(https?:\\*/\\*/)[^\s/?\#"'`<>\\]+(@)
+        "#,
+    )
+    .unwrap()
+});
+
+// The same, percent-encoded inside another URL. `%2F` ends the host.
+static ENCODED_URLS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(%3A%2F%2F)(?:[a-z0-9._~!$*+'()-]|%[013-9a-f][0-9a-f]|%2[0-9a-e])*(%40)")
+        .unwrap()
+});
+
+// Many programs have a `-b` flag. For curl it can hold cookies.
+static CURL_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?xmR)(\s-b\s*)(?:
+        # More text can follow a closing quote directly, but not a new command. An
+        # unclosed quote ends with the line, or crafted text would be rescanned.
+        (?:"[^"=\r\n]+=(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'=\r\n]+=[^'\r\n]*(?:'|$))
+            (?:[^\s"';&|<>()`]|"(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'\r\n]*(?:'|$))*
+        |[^\s"'=]+=(?:[^\s"']|"(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'\r\n]*(?:'|$))+)"#,
+    )
+    .unwrap()
+});
+
+fn mask(input: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(input);
+    let mut apply = |pattern: &Regex, kept: &str| {
+        if let Cow::Owned(masked) = pattern.replace_all(&text, kept) {
+            text = Cow::Owned(masked);
+        }
+    };
+    apply(&PEM, MASK);
+    apply(&URLS, "${1}${3}${5}[REDACTED]${2}${4}${6}");
+    apply(&ENCODED_URLS, "${1}[REDACTED]${2}");
+    if input.contains("curl") {
+        apply(&CURL_COOKIE, "${1}[REDACTED]");
+    }
+    apply(&SECRETS, "${1}${2}[REDACTED]${3}");
+    text
+}
 
 static HOME: LazyLock<Regex> = LazyLock::new(|| {
     // The optional separator lets a Windows profile contain spaces. Keep
@@ -72,8 +140,7 @@ fn clean(input: &str, hide_home: bool, depth: usize) -> String {
             return decoded.to_string();
         }
     }
-    let pem = PEM.replace_all(input, MASK);
-    let masked = SECRETS.replace_all(&pem, "${1}[REDACTED]");
+    let masked = mask(input);
     if hide_home {
         HOME.replace_all(&masked, "~$1").into_owned()
     } else {
@@ -259,6 +326,9 @@ fn sanitize(v: &mut Value, hide_home: bool, depth: usize) {
                     "_password",
                     "_secret",
                     "_secret_access_key",
+                    // Without a separator, as in `sessionCookie`.
+                    "cookie",
+                    "cookies",
                 ]
                 .iter()
                 .any(|suffix| key.ends_with(suffix))
@@ -267,6 +337,15 @@ fn sanitize(v: &mut Value, hide_home: bool, depth: usize) {
                 }
                 true
             });
+            // Recorded HTTP headers can be lists of names and values.
+            let header = map.get("name").and_then(Value::as_str);
+            if header.is_some_and(|name| {
+                name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie")
+            }) {
+                if let Some(value) = map.get_mut("value") {
+                    *value = Value::String(MASK.into());
+                }
+            }
             map.values_mut()
                 .for_each(|item| sanitize(item, hide_home, depth + 1));
         }
@@ -328,6 +407,229 @@ mod tests {
         export(&mut data);
         assert_eq!(data, json!([r"~\repo", "~/repo", r"~\src"]));
         assert!(is_sensitive(Path::new(r"C:\repo\.env.local")));
+    }
+
+    #[test]
+    fn redacts_xai_keys_inside_json_and_urls() {
+        let key = "xai-hidden0123456789";
+        let mut data = json!({
+            "note": format!("use {key} here"),
+            "encoded": format!(r#"{{"args":["{key}"]}}"#),
+            "url": format!("https://api.example.com/v1?k={key}&page=2"),
+        });
+        value(&mut data);
+        assert!(!data.to_string().contains("hidden"), "{data}");
+        assert_eq!(
+            data["url"],
+            "https://api.example.com/v1?k=[REDACTED]&page=2"
+        );
+        for (input, expected) in [
+            // Clipped JSON stays text, so an escape can precede the key.
+            (
+                format!(r#"{{"out":"line\n{key}"#),
+                r#"{"out":"line\n[REDACTED]"#,
+            ),
+            (
+                format!("https://example.com/?next=%3Fk%3D{key}"),
+                "https://example.com/?next=%3Fk%3D[REDACTED]",
+            ),
+            (
+                format!("{key}-Cookie: sid=hidden1"),
+                "[REDACTED]: sid=hidden1",
+            ),
+            (
+                "curl -H \"X-Key: xai-\"hidden0123 u".into(),
+                "curl -H \"X-Key: [REDACTED]\" u",
+            ),
+            ("the xai-org account".into(), "the xai-org account"),
+        ] {
+            assert_eq!(text(&input), expected);
+        }
+        let long = format!("/logs/xai-{}.jsonl", "a1".repeat(40));
+        assert!(is_sensitive(Path::new(&long)));
+        assert!(is_sensitive(Path::new(&long.to_uppercase())));
+        assert!(!is_sensitive(Path::new(
+            "/logs/-work-xai-inference/a.jsonl"
+        )));
+        assert!(!is_sensitive(Path::new(
+            "/logs/-work-xai-inference-service-with-a-very-long-project-name/a.jsonl"
+        )));
+        assert!(is_sensitive(Path::new(
+            "/logs/xai-cache-sk-hidden1234/a.jsonl"
+        )));
+        assert!(is_sensitive(Path::new(
+            "/logs/rollout-fooxai-sk-hidden1234.jsonl"
+        )));
+        assert!(is_sensitive(Path::new(
+            "/logs/xai-cache-AKIAABCDEFGHIJKLMNOP/a.jsonl"
+        )));
+    }
+
+    #[test]
+    fn redacts_credentials_in_urls_only() {
+        for (input, expected) in [
+            (
+                "postgresql://app:hidden@db:5432/main",
+                "postgresql://[REDACTED]@db:5432/main",
+            ),
+            (
+                "postgresql+psycopg2://app:hid/den@h@db/main?ssl=1",
+                "postgresql+psycopg2://[REDACTED]@db/main?ssl=1",
+            ),
+            (
+                r#"response={"dsn":"postgres:\/\/app:hidden@db\/main"}"#,
+                r#"response={"dsn":"postgres:\/\/[REDACTED]@db\/main"}"#,
+            ),
+            ("redis://:hidden@cache/0", "redis://[REDACTED]@cache/0"),
+            (
+                "mongodb+srv://a:hidden@h1:1,h2:2/x",
+                "mongodb+srv://[REDACTED]@h1:1,h2:2/x",
+            ),
+            (
+                "git clone https://bot:hid@den@example.com/a.git",
+                "git clone https://[REDACTED]@example.com/a.git",
+            ),
+            (
+                "https://hidden@example.com/a.git",
+                "https://[REDACTED]@example.com/a.git",
+            ),
+            (
+                "ftp://me:hid?den#1@example.com",
+                "ftp://[REDACTED]@example.com",
+            ),
+            (
+                "https://p.example/?u=https%3A%2F%2Fbot%3Ahidden%40git.example%2Fa",
+                "https://p.example/?u=https%3A%2F%2F[REDACTED]%40git.example%2Fa",
+            ),
+            (
+                "https://p.example/?u=https%3A%2F%2Fa%3Ahid(den)'s%40db.example",
+                "https://p.example/?u=https%3A%2F%2F[REDACTED]%40db.example",
+            ),
+            (
+                r#"psql \"postgres://a:hidden@h/d\" -c x"#,
+                r#"psql \"postgres://[REDACTED]@h/d\" -c x"#,
+            ),
+        ] {
+            assert_eq!(text(input), expected);
+            // Masked text can be masked again, for example on export.
+            assert_eq!(text(expected), expected);
+            let mut data = json!({"items": [input]});
+            value(&mut data);
+            assert_eq!(data["items"][0], expected);
+        }
+        for plain in [
+            "http://localhost:4873/@scope/pkg",
+            "postgres://db:5432/main?application_name=a@b",
+            "ssh://git@example.com/a.git",
+            "https://example.com/a?mail=b@c.example",
+            "https://example.com?mail=b@c.example",
+            "git@example.com:a/b.git",
+            "https://p.example/?u=https%3A%2F%2Fgit.example%2Fa%3Fm%3Db%40c",
+            "https://medium.example/@author",
+        ] {
+            assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn masking_stays_linear_on_a_line_without_spaces() {
+        let line = "postgres://u:pxai-abcdefgh/https%3A%2F%2Fu%3Ap%40h/".repeat(20_000);
+        let start = std::time::Instant::now();
+        assert!(!text(&line).contains("abcdefgh"));
+        // About a second in a debug build. Quadratic scanning takes minutes.
+        assert!(start.elapsed().as_secs() < 30);
+    }
+
+    #[test]
+    fn redacts_cookies_in_headers_flags_and_json() {
+        for (input, expected) in [
+            (
+                "Cookie: sid=hidden1; theme=hidden2\r\nHost: example.com",
+                "Cookie: [REDACTED]\r\nHost: example.com",
+            ),
+            (
+                "Set-Cookie: sid=\"hidden 1\"; Path=/; HttpOnly\nx",
+                "Set-Cookie: [REDACTED]\nx",
+            ),
+            (
+                "curl -H 'Cookie: a=hidden1; b=hidden2' https://example.com",
+                "curl -H 'Cookie: [REDACTED]' https://example.com",
+            ),
+            (
+                r#"curl -H "cookie: a=hidden1; b=hidden2" "https://example.com""#,
+                r#"curl -H "cookie: [REDACTED]" "https://example.com""#,
+            ),
+            (
+                "curl --cookie 'a=hidden1; b=hidden2' -b 'c=hidden3; d=hidden4' -b e=hidden5 u",
+                "curl --cookie [REDACTED] -b [REDACTED] -b [REDACTED] u",
+            ),
+            (
+                r#"Cookie: a="hidden1\hidden2"; b=hidden3"#,
+                "Cookie: [REDACTED]",
+            ),
+            (
+                r#"curl -H "Cookie: a=\"hidden1\\hidden2\"; b=hidden3" https://example.com"#,
+                r#"curl -H "Cookie: [REDACTED]" https://example.com"#,
+            ),
+            (
+                r#"curl -H "Cookie: a=\"hidden1\"; b=hidden2" https://example.com"#,
+                r#"curl -H "Cookie: [REDACTED]" https://example.com"#,
+            ),
+            (
+                r#"-d "{\"Cookie\": \"a=hidden1; b=hidden2\"}""#,
+                r#"-d "{\"Cookie\": \"[REDACTED]\"}""#,
+            ),
+            (
+                "curl -ba=hidden1 -b b='hidden 2' -b c=\"hidden 3\"hidden4 u",
+                "curl -b[REDACTED] -b [REDACTED] -b [REDACTED] u",
+            ),
+            (
+                "curl -b 'sid=hidden1;'theme=hidden2 -b \"a=hidden3;\"'b=hidden4' u",
+                "curl -b [REDACTED] -b [REDACTED] u",
+            ),
+            (
+                "curl -b 'sid=hidden1';echo ok && curl -b \"a=hidden2\"|wc",
+                "curl -b [REDACTED];echo ok && curl -b [REDACTED]|wc",
+            ),
+            (
+                r#"$(curl -b 'a=hidden1;'"b=hidden2\" hidden3") curl -b 'a=hidden4'>out"#,
+                "$(curl -b [REDACTED]) curl -b [REDACTED]>out",
+            ),
+            (
+                "curl -b 'a=hidden1\r\ncurl -b a=\"hidden2 \\\nok",
+                "curl -b [REDACTED]\r\ncurl -b [REDACTED]\nok",
+            ),
+            (
+                r#"curl -b "sid=\"hidden1\"; theme=hidden2" u"#,
+                "curl -b [REDACTED] u",
+            ),
+            ("COOKIE=sid=hidden1 npm test", "COOKIE=[REDACTED] npm test"),
+            (
+                "SESSION_COOKIE=hidden1 run",
+                "SESSION_COOKIE=[REDACTED] run",
+            ),
+        ] {
+            assert_eq!(text(input), expected);
+            assert_eq!(text(expected), expected);
+        }
+        let mut data = json!({
+            "headers": {"Cookie": "a=hidden", "set-cookie": ["b=hidden"], "Accept": "*/*"},
+            "cookies": [{"name": "sid", "value": "hidden"}],
+            "sessionCookie": "c=hidden; d=hidden",
+            "body": r#"{"cookie":"a=hidden"}"#,
+            "har": [{"name": "Cookie", "value": "a=hidden"}],
+            "remotes": {"https://bot:hidden@example.com": 1, "https%3A%2F%2Fb%3Ahidden%40h": 2},
+        });
+        value(&mut data);
+        assert!(!data.to_string().contains("hidden"), "{data}");
+        assert_eq!(data["headers"]["Accept"], "*/*");
+        for plain in [
+            "git checkout -b feature=cleanup",
+            "curl --cookie-jar jar.txt -b jar.txt u",
+            "Clear your cookies, then retry",
+        ] {
+            assert_eq!(text(plain), plain);
+        }
     }
 
     #[test]

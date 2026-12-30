@@ -10,6 +10,7 @@ export const HARNESS_LABEL: Record<HarnessKind, string> = {
   pi: "Pi",
   mini_swe_agent: "mini-swe-agent",
   deepseek_harness: "DeepSeek Harness",
+  grok: "Grok",
   hf_dataset: "Hugging Face",
 };
 

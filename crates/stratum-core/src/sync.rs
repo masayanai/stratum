@@ -247,7 +247,10 @@ impl Plan {
             if self.offset != 0
                 && matches!(
                     session.summary.harness,
-                    HarnessKind::Codex | HarnessKind::ClaudeCode | HarnessKind::Pi
+                    HarnessKind::Codex
+                        | HarnessKind::ClaudeCode
+                        | HarnessKind::Pi
+                        | HarnessKind::Grok
                 )
             {
                 restore_context(db, &mut session, &self.previous)?;
