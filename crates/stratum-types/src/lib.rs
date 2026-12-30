@@ -23,6 +23,7 @@ pub enum HarnessKind {
     Pi,
     MiniSweAgent,
     DeepseekHarness,
+    Grok,
     HfDataset,
 }
 
@@ -96,6 +97,7 @@ impl SessionSummary {
             HarnessKind::Pi => "pi",
             HarnessKind::MiniSweAgent => "mini_swe_agent",
             HarnessKind::DeepseekHarness => "dsh",
+            HarnessKind::Grok => "grok",
             HarnessKind::HfDataset => "hf",
         };
         Self {
@@ -252,6 +254,7 @@ mod tests {
             HarnessKind::Pi,
             HarnessKind::MiniSweAgent,
             HarnessKind::DeepseekHarness,
+            HarnessKind::Grok,
             HarnessKind::HfDataset,
         ];
         assert_eq!(
@@ -263,6 +266,7 @@ mod tests {
                 "pi",
                 "mini_swe_agent",
                 "deepseek_harness",
+                "grok",
                 "hf_dataset"
             ])
         );

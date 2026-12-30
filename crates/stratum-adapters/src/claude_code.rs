@@ -50,7 +50,7 @@ impl HarnessAdapter for ClaudeCode {
         // A fork's log opens with a reference to its parent, then a copy of the
         // call that created the fork, then the fork's own prompt.
         let mut inherits = awaits_prompt(path, offset, transcript)?;
-        read_log(path, offset, previous, |slot, mut row| {
+        read_log(path, offset, u64::MAX, previous, |slot, mut row| {
             // Never retain request blobs, routing credentials, owner data or attachments.
             let Some("user" | "assistant" | "fork-context-ref" | "custom-title") =
                 row["type"].as_str()

@@ -129,7 +129,7 @@ stratum-cli session events "$SESSION_ID" --limit 100 --format json |
 | オプション | 指定値と動作 |
 | --- | --- |
 | `--query <QUERY>` | セッションメタデータとイベント本文を検索する。`list`、`projects`、`stats` で指定できる。 |
-| `--harness <LIST>` | オプションを繰り返すか、カンマで区切る。正準の指定値は `codex`、`claude_code`、`opencode`、`pi`、`mini_swe_agent`、`deepseek_harness`、`hf_dataset`。別名 `--harnesses` も使える。 |
+| `--harness <LIST>` | オプションを繰り返すか、カンマで区切る。正準の指定値は `codex`、`claude_code`、`opencode`、`pi`、`mini_swe_agent`、`deepseek_harness`、`grok`、`hf_dataset`。別名 `--harnesses` も使える。 |
 | `--source-kind <KIND>` | `local` または `imported`。 |
 | `--dataset-name <NAME>` | データセット名の完全一致。 |
 | `--model <MODEL>` | モデル文字列の完全一致。 |

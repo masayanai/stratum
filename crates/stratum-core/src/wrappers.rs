@@ -23,7 +23,8 @@ fn starts_session(launch: &ShellLaunch) -> bool {
     matches!(launch.continues, Continues::Nothing)
 }
 
-/// Remember what a script written in this session starts, but not its text.
+/// Remember what a script written in this session starts and in which projects,
+/// but not its text.
 pub(crate) fn record_script(tx: &Connection, session: &str, path: &str, text: &str) -> Result<()> {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     if !is_script(file) {
@@ -42,12 +43,13 @@ pub(crate) fn record_script(tx: &Connection, session: &str, path: &str, text: &s
         .filter(|script| script != file)
         .map(|script| (None, Some(script)));
     let mut insert = tx.prepare_cached(
-        "INSERT INTO launchers(session_id,name,target,runs) SELECT ?1,?2,?3,?4
+        "INSERT INTO launchers(session_id,name,target,runs,projects) SELECT ?1,?2,?3,?4,?5
          WHERE NOT EXISTS (SELECT 1 FROM launchers
-            WHERE session_id=?1 AND name=?2 AND target IS ?3 AND runs IS ?4)",
+            WHERE session_id=?1 AND name=?2 AND target IS ?3 AND runs IS ?4 AND projects IS ?5)",
     )?;
+    let projects = serde_json::to_string(&found.projects)?;
     for (target, script) in targets.into_iter().chain(runs) {
-        insert.execute(params![session, file, target, script])?;
+        insert.execute(params![session, file, target, script, projects])?;
     }
     Ok(())
 }
@@ -174,6 +176,13 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
                 SELECT 1 FROM launchers n WHERE n.name=s.runs AND n.target=?3))))
          ORDER BY r.runs IS NOT NULL LIMIT 1",
     )?;
+    // The call may name only a script that this session wrote, while the script
+    // names the project.
+    let mut inside = tx.prepare_cached(
+        "SELECT 1 FROM launchers r CROSS JOIN launchers s ON s.name=r.runs
+         WHERE r.session_id=?1 AND r.event_index=?2 AND s.session_id=?1 AND s.target=?3
+            AND EXISTS (SELECT 1 FROM json_each(s.projects) p WHERE p.value=?4)",
+    )?;
     let mut stmt = tx.prepare_cached(
         "SELECT rowid,parent_id,event_index,start_ms,captured,cwd,model,projects,continues FROM invocations
          WHERE wrapped=1 AND start_ms<=?1+?3 AND end_ms>=?1-?4 AND parent_id<>?2
@@ -201,9 +210,16 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
+        let shared = match &root {
+            Some(root) => {
+                projects.contains(root)
+                    || inside.exists(params![parent, index, child.harness, root])?
+            }
+            None => false,
+        };
         let project = root
             .clone()
-            .filter(|root| projects.contains(root))
+            .filter(|_| shared)
             .or_else(|| cwd.clone().filter(|_| cwd == here))
             .filter(|_| !resumes);
         calls.push(Call {

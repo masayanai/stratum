@@ -267,7 +267,7 @@ fn literal(segment: &str, word: &str) -> bool {
 const MAX_NESTING: usize = 8;
 // Marks where a here-document was. Control characters never start a real word.
 const DOCUMENT: &str = "\u{1}";
-const HARNESSES: &[&str] = &["codex", "claude", "opencode", "pi", "dsh"];
+const HARNESSES: &[&str] = &["codex", "claude", "opencode", "pi", "dsh", "grok"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "source", "."];
 /// Programs that run their arguments in the same directory.
 const RUNNERS: &[&str] = &[
@@ -639,19 +639,37 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
             has(&["--resume", "-r", "--continue", "-c"])
                 || args.iter().any(|s| s.starts_with("--resume=")),
         ),
+        HarnessKind::Grok => (
+            option(args, &["--session-id", "-s"])
+                .or_else(|| option(args, &["--resume", "-r"]).filter(is_uuid)),
+            has(&["--resume", "-r", "--continue", "-c", "--fork"])
+                || (args.iter()).any(|s| s.starts_with("--resume=") || s.starts_with("--fork=")),
+        ),
         _ => (
             option(args, &["--session-id", "--session"]),
             has(&["--continue", "-c", "--resume", "-r"]),
         ),
     };
     let id = id.filter(|id| !id.is_empty());
-    if harness == HarnessKind::ClaudeCode {
-        let created = option(args, &["--session-id"]);
+    if matches!(harness, HarnessKind::ClaudeCode | HarnessKind::Grok) {
+        let grok = harness == HarnessKind::Grok;
+        let created = option(
+            args,
+            if grok {
+                &["--session-id", "-s"]
+            } else {
+                &["--session-id"]
+            },
+        );
         // A fork gets a new ID, but its log may repeat older messages.
-        if resumes && has(&["--fork-session"]) {
+        let forks = grok
+            && args
+                .iter()
+                .any(|s| s == "--fork" || s.starts_with("--fork="));
+        if forks || (resumes && has(&["--fork-session"])) {
             return (created, Continues::Any);
         }
-        // Claude refuses to reuse an ID given for a new session.
+        // Both CLIs refuse to reuse an ID given for a new session.
         if created.is_some() {
             return (created, Continues::Nothing);
         }
@@ -675,6 +693,13 @@ fn headless(exe: &str, args: &[String]) -> Option<HarnessKind> {
         "opencode" if has("run") => HarnessKind::OpenCode,
         "pi" if has("-p") || has("--print") || option(args, &["--mode"]) == Some("json") => {
             HarnessKind::Pi
+        }
+        "grok"
+            if has("-p")
+                || has("--single")
+                || option(args, &["--single", "--prompt-file", "--prompt-json"]).is_some() =>
+        {
+            HarnessKind::Grok
         }
         "dsh" if option(args, &["--profile"]) == Some("headless") => HarnessKind::DeepseekHarness,
         _ => return None,

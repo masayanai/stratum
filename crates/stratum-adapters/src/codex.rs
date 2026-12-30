@@ -34,7 +34,7 @@ impl HarnessAdapter for Codex {
         } else {
             0
         };
-        read_log(path, offset, previous, |slot, mut row| {
+        read_log(path, offset, u64::MAX, previous, |slot, mut row| {
             let inherited = row["ordinal"].as_u64().is_some_and(|n| n < own);
             let Some(kind) = string(&row["type"]) else {
                 return;

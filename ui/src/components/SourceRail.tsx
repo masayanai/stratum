@@ -6,7 +6,7 @@ import type { CliState } from "./CliAccess";
 import { HarnessMark } from "./HarnessMark";
 import { Icon } from "./Icon";
 
-const HARNESSES: HarnessKind[] = ["codex", "claude_code", "opencode", "pi", "mini_swe_agent", "deepseek_harness"];
+const HARNESSES: HarnessKind[] = ["codex", "claude_code", "opencode", "pi", "mini_swe_agent", "deepseek_harness", "grok"];
 
 interface Props {
   source: Source;

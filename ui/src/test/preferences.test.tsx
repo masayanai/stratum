@@ -240,7 +240,7 @@ describe("projects", () => {
 
 describe("HarnessMark", () => {
   // The start of the first path in each official SVG, with the fill it is drawn in.
-  const OFFICIAL: Record<HarnessKind, [path: string, fill: string]> = {
+  const OFFICIAL: Record<Exclude<HarnessKind, "grok">, [path: string, fill: string]> = {
     codex: ["M508.749 317.399C516.777", "currentColor"],
     claude_code: ["M18.7657 62.4437L37.1822", "#D97757"],
     opencode: ["M180 240H60V120H180V240Z", "currentColor"],
@@ -256,5 +256,10 @@ describe("HarnessMark", () => {
     expect(first.getAttribute("d")!.startsWith(path)).toBe(true);
     expect(first.getAttribute("fill")).toBe(fill);
     expect([mark.getAttribute("width"), mark.querySelectorAll("[stroke]").length]).toEqual(["20", 0]);
+  });
+  it("draws a plain letter for Grok", () => {
+    render(<HarnessMark harness="grok" size={20} />);
+    const mark = screen.getByRole("img", { name: "Grok" });
+    expect(mark.querySelector("path")!.getAttribute("fill")).toBe("currentColor");
   });
 });

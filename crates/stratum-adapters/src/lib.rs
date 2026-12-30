@@ -2,6 +2,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod dsh;
+pub mod grok;
 mod hf_dataset;
 pub mod mini_swe;
 pub mod opencode;
@@ -15,7 +16,7 @@ use anyhow::{ensure, Result};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use stratum_types::*;
@@ -60,6 +61,7 @@ pub fn watch_roots() -> Vec<(HarnessKind, PathBuf)> {
             (ClaudeCode, home.join(".claude/projects")),
             (Pi, home.join(".pi/agent/sessions")),
             (DeepseekHarness, home.join(".dsh/sessions")),
+            (Grok, home.join(".grok/sessions")),
         ]);
     }
     roots.extend(data_roots("opencode").into_iter().map(|p| (OpenCode, p)));
@@ -72,6 +74,7 @@ pub fn registry() -> Vec<Box<dyn HarnessAdapter>> {
     if let Some(home) = stratum_types::home_dir() {
         adapters.push(Box::new(codex::Codex(home.join(".codex"))));
         adapters.push(Box::new(claude_code::ClaudeCode(home.join(".claude"))));
+        adapters.push(Box::new(grok::Grok(home.join(".grok"))));
     }
     adapters.push(Box::new(opencode::OpenCodeAdapter));
     adapters.push(Box::new(pi::PiAdapter));
@@ -87,11 +90,12 @@ fn discover_logs(root: &Path, accept: fn(&Path) -> bool) -> Result<Vec<PathBuf>>
 fn read_log(
     path: &Path,
     offset: u64,
+    limit: u64,
     previous: &[SessionSummary],
     mut record: impl FnMut(&mut Option<ParsedSession>, Value),
 ) -> Result<ParseBatch> {
     let mut session = previous.first().cloned().map(ParsedSession::new);
-    let next_offset = read_complete_lines(path, offset, |_, line| {
+    let next_offset = read_complete_lines(path, offset, limit, |_, line| {
         // A corrupt line must not stall the live cursor or expose its contents in errors.
         if let Ok(row) = serde_json::from_slice(line) {
             record(&mut session, row);
@@ -105,10 +109,12 @@ fn read_log(
 }
 
 // Live JSONL writers may stop anywhere, including partway through a UTF-8 character.
-// Only advance the byte cursor past a complete, newline-terminated record.
+// Only advance the byte cursor past a complete, newline-terminated record. Records
+// longer than `limit` bytes are skipped without holding them in memory.
 fn read_complete_lines(
     path: &Path,
     offset: u64,
+    limit: u64,
     mut record: impl FnMut(u64, &[u8]) -> Result<()>,
 ) -> Result<u64> {
     ensure!(
@@ -121,12 +127,19 @@ fn read_complete_lines(
     let mut next_offset = offset;
     loop {
         line.clear();
-        input.read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
-            return Ok(next_offset);
+        let mut length = 0;
+        while line.last() != Some(&b'\n') {
+            line.clear();
+            let read = (&mut input).take(limit).read_until(b'\n', &mut line)?;
+            if read == 0 {
+                return Ok(next_offset);
+            }
+            length += read as u64;
         }
-        record(next_offset, &line)?;
-        next_offset += line.len() as u64;
+        if length <= limit {
+            record(next_offset, &line)?;
+        }
+        next_offset += length;
     }
 }
 
@@ -159,6 +172,17 @@ fn tool_call(id: &Value, name: &Value, input: &Value) -> EventKind {
     )
 }
 
+/// "tool" stands for a call that an earlier append already stored.
+fn called_tool<'a>(session: &'a ParsedSession, id: &str) -> &'a str {
+    let name = session.events.iter().rev().find_map(|e| match &e.kind {
+        EventKind::ToolCall {
+            call_id, tool_name, ..
+        } if call_id == id => Some(tool_name.as_str()),
+        _ => None,
+    });
+    name.unwrap_or("tool")
+}
+
 fn result(
     session: &ParsedSession,
     id: &Value,
@@ -167,17 +191,9 @@ fn result(
     exit_code: Option<i32>,
 ) -> EventKind {
     let call_id = id.as_str().unwrap_or_default();
-    let name = session.events.iter().rev().find_map(|e| match &e.kind {
-        EventKind::ToolCall {
-            call_id: key,
-            tool_name,
-            ..
-        } if key == call_id => Some(tool_name.as_str()),
-        _ => None,
-    });
     util::tool_result(
         call_id.into(),
-        name.unwrap_or("tool").into(),
+        called_tool(session, call_id).into(),
         output,
         error,
         exit_code,
@@ -208,6 +224,7 @@ mod tests {
             vec![
                 HarnessKind::Codex,
                 HarnessKind::ClaudeCode,
+                HarnessKind::Grok,
                 HarnessKind::OpenCode,
                 stratum_types::HarnessKind::Pi,
                 stratum_types::HarnessKind::MiniSweAgent,
@@ -225,6 +242,9 @@ mod tests {
             "codex --version; codex help exec",
             "claude -p --help",
             "opencode run --help && claude --print --version",
+            "grok --prompt-file brief.md --help",
+            "grok --version",
+            "grok 'fix the tests'",
         ] {
             let kind = util::tool_call(
                 "call".into(),
@@ -246,6 +266,9 @@ mod tests {
             "dsh --profile headless --session-id child",
             "claude -p --session='child'",
             "opencode run -s child",
+            "grok -p go -s child",
+            "grok --prompt-file=brief.md --session-id child --sandbox read-only",
+            "grok --single go --resume old --fork-session -s child",
             "codex exec --help; claude -p --session-id child",
         ] {
             let kind = util::tool_call(
@@ -285,6 +308,10 @@ mod tests {
             ),
             (format!("claude -p -r {id}"), Some(id)),
             ("claude -p --resume title".into(), None),
+            ("grok --prompt-json '[]' --sandbox read-only".into(), None),
+            (format!("grok -p go --resume {id}"), Some(id)),
+            ("grok -p go -r title".into(), None),
+            (format!("grok -p go --fork {id}"), None),
         ] {
             let kind = util::tool_call(
                 "call".into(),

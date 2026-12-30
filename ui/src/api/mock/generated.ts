@@ -26,6 +26,7 @@ const LOCAL: [HarnessKind, string, string, string][] = [
   ["claude_code", "claude-haiku-5-5", "Summarise failing nightly jobs", "infra"],
   ["pi", "qwen-4-coder", "Convert callbacks in the upload client to async", "fieldnotes"],
   ["deepseek_harness", "deepseek-v4", "Derive a tighter bound for the bloom filter size", "ranker"],
+  ["grok", "grok-4.7", "Review the retry change for races", "ledger"],
 ];
 
 const ISSUES = [
@@ -70,7 +71,7 @@ export function generatedSessions(now: number): MockSession[] {
 
   for (let i = 0; i < 70; i++) {
     const [harness, model, title, project] = LOCAL[i % LOCAL.length]!;
-    const prefix = { codex: "codex", claude_code: "claude", opencode: "opencode", pi: "pi", mini_swe_agent: "mini_swe_agent", deepseek_harness: "dsh", hf_dataset: "hf" }[harness];
+    const prefix = { codex: "codex", claude_code: "claude", opencode: "opencode", pi: "pi", mini_swe_agent: "mini_swe_agent", deepseek_harness: "dsh", grok: "grok", hf_dataset: "hf" }[harness];
     const id = Math.floor(random() * 0xffffffff).toString(16).padStart(8, "0");
     out.push(
       fill(
