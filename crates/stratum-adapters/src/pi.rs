@@ -114,6 +114,10 @@ fn parse_file(path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<P
             scrub_dates(&mut entry, &["timestamp"]);
             if let Some(message) = entry.get_mut("message") {
                 scrub_dates(message, &["timestamp"]);
+                // Each block becomes an event of its own.
+                if let Some(Value::Array(blocks)) = message.get_mut("content") {
+                    redact::rest_of_keys(blocks);
+                }
             }
             let session = session.as_mut().unwrap();
             let blocks = entry
@@ -481,6 +485,30 @@ mod tests {
             serde_json::to_string(&(&session.summary, &session.events, &session.payloads)).unwrap();
         assert!(!serialized.contains("sk-fixture123456"));
         assert!(!serialized.contains("credential-fixture-id"));
+    }
+
+    #[test]
+    fn a_private_key_stays_masked_across_blocks_that_become_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("key.jsonl");
+        let key = serde_json::json!([
+            {"type": "text", "text": "-----BEGIN PRIVATE KEY-----\nhidden"},
+            {"type": "text", "text": "hidden\n-----END PRIVATE KEY-----\nafter"},
+        ]);
+        let log = [
+            serde_json::json!({"type": "session", "version": 3, "id": "key"}),
+            serde_json::json!({"type": "message", "message": {"role": "assistant", "content": key}}),
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": key}}),
+        ];
+        fs::write(&path, log.map(|row| format!("{row}\n")).concat())?;
+        let batch = PiAdapter.parse(&path, 0, &[])?;
+        let shown = format!("{batch:?}");
+        assert_eq!(batch.sessions[0].events.len(), 3, "{shown}");
+        assert!(
+            !shown.contains("hidden") && shown.contains("after"),
+            "{shown}"
+        );
+        Ok(())
     }
 
     #[test]

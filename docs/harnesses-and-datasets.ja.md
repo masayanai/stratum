@@ -222,10 +222,10 @@ Tauri IPC と CLI ブリッジは同じエクスポート処理を使う。既�
 
 - 設定代入と CLI オプション：`<prefix>_api_key`、`token`（`access_`、`refresh_`、`auth_`、`private_` 付きを含む）、`password`、`passwd`、`secret`、`secret_key`、`secret_access_key`、`credential`、`credential_id`、`authorization` に続く `:` または `=` の値、および `--api-key`、`--password`、`--token`、`--secret` の引数。
 - `Bearer <token>` 形式の認証ヘッダ。
-- Cookie：`Cookie` と `Set-Cookie` ヘッダのすべての組、`cookie` で終わる名前への代入値、`--cookie` と curl の `-b name=value` の値、および `"name": "Cookie"` と記録されたヘッダの値。
+- Cookie：`Cookie` と `Set-Cookie` ヘッダのすべての組、`cookie` で終わる名前への代入値、`--cookie` と curl の `-b name=value` の値、および `"name": "Cookie"` と記録されたヘッダの値。curl コマンドでは、エスケープされた空白、改行、連結された引用符、`$'..'` 文字列をまたいで、シェルの単語の終わりまで伏字化する。
 - URL 内の認証情報：すべてのスキームの `user:password@` と、`http` および `https` の `token@`。スキームとホストは残す。
 - 主要サービスのトークン接頭辞：`xai-`、`sk-`、`rk-`、`key-`、`glpat-`、`hf_`、`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、`github_pat_`、`xox[baprs]-`、`AKIA[A-Z0-9]{16}`、`AIza...`、および 3 セグメント JWT（`eyJ...`）。
-- 複数行の PEM 秘密鍵ブロック（`-----BEGIN ... PRIVATE KEY-----` から `-----END ... PRIVATE KEY-----`）。
+- 複数行の PEM 秘密鍵ブロック（`-----BEGIN ... PRIVATE KEY-----` から `-----END ... PRIVATE KEY-----`）。鍵が同じ出力の次のコンテンツブロックに続く場合は、鍵の終わりまでをすべて伏字化する。鍵の一部を含む JSON ブロックは全体を伏字化する。
 
 ### エクスポート時のホームパス伏字化
 

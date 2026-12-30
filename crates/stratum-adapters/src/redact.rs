@@ -38,21 +38,77 @@ static PEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)-----BEGIN\s[^-\r\n]*PRIVATE\sKEY-----.*?(?:-----END\s[^-\r\n]*PRIVATE\sKEY-----|\z)").unwrap()
 });
 
+static PEM_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)-----END\s[^-\r\n]*PRIVATE\sKEY-----").unwrap());
+
+/// Hides the rest of a private key that began in an earlier block of the same output.
+/// Call this for each block in order, before masking it. `open` carries the state and
+/// starts as false. Returns the block's new text if it had to change.
+pub(crate) fn rest_of_key(block: &str, open: &mut bool) -> Option<String> {
+    let mut shown = block;
+    let mut hidden = None;
+    if *open {
+        let end = PEM_END.find(block).map(|end| end.end());
+        *open = end.is_none();
+        shown = &block[end.unwrap_or(block.len())..];
+        // What remains of a JSON block would no longer be masked by its keys.
+        let json = block.trim_start().starts_with(['{', '[', '"']);
+        hidden = Some(format!("{MASK}{}", if json { "" } else { shown }));
+    }
+    // A block without an end was already searched for one.
+    if !*open {
+        *open = PEM
+            .find_iter(shown)
+            .last()
+            .is_some_and(|key| !PEM_END.is_match(key.as_str()));
+    }
+    hidden
+}
+
+/// Applies `rest_of_key` to the texts in a list of content blocks.
+pub(crate) fn rest_of_keys(items: &mut [Value]) {
+    let mut open = false;
+    for item in items {
+        let text = match item {
+            Value::String(text) => Some(text),
+            Value::Object(block) => match block.get_mut("text") {
+                Some(Value::String(text)) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(text) = text {
+            if let Some(hidden) = rest_of_key(text, &mut open) {
+                *text = hidden;
+            }
+        }
+    }
+}
+
 fn contains_secret(input: &str) -> bool {
     matches!(mask(input), Cow::Owned(_))
+}
+
+// The pairs of a cookie header, for patterns with the `x` flag.
+macro_rules! cookie_pairs {
+    () => {
+        r#"[^\s=;,"'\\]+=(?:"(?:\\.|[^"\\\r\n])*"|\\+"(?:[^"\\\r\n]|\\+[^"\\\r\n])*\\+"|[^;\r\n"'\\]*)
+            (?:;[\ \t]*[^=;\r\n"'\\]*(?:=(?:"(?:\\.|[^"\\\r\n])*"|\\+"(?:[^"\\\r\n]|\\+[^"\\\r\n])*\\+"|[^;\r\n"'\\]*))?)*"#
+    };
 }
 
 // ASCII token boundaries keep searches fast on long multilingual tool output.
 // The first two captures retain names of headers and assignments and CLI flags,
 // never their values. The third keeps quotes balanced.
 static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    Regex::new(concat!(
         r#"(?ix)
     # Cookie headers hold several pairs, so mask through the last one. After an
     # unquoted `COOKIE=`, the value ends at a space.
     ((?-u:\b)(?:set-|[a-z0-9_]+_)?cookies?2?\\*["']?\s*(?::\s*\\*["']?|=\s*\\*["']))
-        [^\s=;,"'\\]+=(?:"(?:\\.|[^"\\\r\n])*"|\\+"(?:[^"\\\r\n]|\\+[^"\\\r\n])*\\+"|[^;\r\n"'\\]*)
-        (?:;[\ \t]*[^=;\r\n"'\\]*(?:=(?:"(?:\\.|[^"\\\r\n])*"|\\+"(?:[^"\\\r\n]|\\+[^"\\\r\n])*\\+"|[^;\r\n"'\\]*))?)*
+        "#,
+        cookie_pairs!(),
+        r#"
     |((?-u:\b)(?:[a-z0-9_]+_)?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?|private[_-]?)?token|password|passwd|(?:client[_-]?)?secret|secret_access_key|secret[_-]?key|credential(?:[_-]?id)?|authorization|cookies?)(?-u:\b)["']?\s*[:=]\s*|--(?:api-key|password|token|secret|cookie)\s+)
     (?:"(?:\\.|[^"\\])*"|'[^']*'|(?:(?:bearer|basic)\s+)?["']?[^\s,;}"'&]+)
     |(?-u:\b)bearer\s+[a-z0-9._~+/=-]+
@@ -60,7 +116,8 @@ static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
     |xai-(["']{0,2})[a-z0-9_-]{8,}
     |(?-u:\b)(?:(?:sk-|rk-|key-|glpat-|hf_)[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]+|xox[baprs]-[a-z0-9-]+|AKIA[A-Z0-9]{16}|AIza[a-z0-9_-]{30,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)
         "#,
-    ).unwrap()
+    ))
+    .unwrap()
 });
 
 // Credentials in URLs, between the scheme and the `@` before the host. Slashes
@@ -87,10 +144,25 @@ static ENCODED_URLS: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-// Many programs have a `-b` flag. For curl it can hold cookies.
+// Where curl takes cookies: as a value of its own, or in a header. Many programs
+// have a `-b` flag. For curl it can hold cookies. A line can end in a backslash
+// before the value.
 static CURL_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?xmR)(\s-b\s*)(?:
+        r#"(?x)\s(?:
+        (-b|--cookie(?:=|\s|\\\r?\n))(?:\s|\\\r?\n)*
+        |(?:-H|--header)=?(?:\s|\\\r?\n)*(?i:
+            (\$?["'])(?:set-)?cookie2?\s*(?::|\\(?:x3a|u0{0,2}3a|0?72))\s*
+            |(?:set-)?cookie2?\s*:((?:\\[\ \t])*)))"#,
+    )
+    .unwrap()
+});
+
+// Text that only looks like shell input, such as a command inside clipped JSON, can
+// use quotes in ways that a shell would not. Mask at least what these match there.
+static CURL_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?xmR)\A(?:
         # More text can follow a closing quote directly, but not a new command. An
         # unclosed quote ends with the line, or crafted text would be rescanned.
         (?:"[^"=\r\n]+=(?:\\.|[^"\\\r\n])*\\?(?:"|$)|'[^'=\r\n]+=[^'\r\n]*(?:'|$))
@@ -99,21 +171,189 @@ static CURL_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static COOKIE_PAIRS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(concat!(r"(?ix)\A", cookie_pairs!())).unwrap());
+
+/// Masks the cookies of curl commands, through the end of the shell word they are in.
+fn mask_curl(input: &str) -> Option<String> {
+    let mut words = ShellWords {
+        text: input.as_bytes(),
+        closings: [0; 3],
+    };
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(found) = CURL_COOKIE.captures_at(input, at) {
+        // An escaped space after `Cookie:` belongs to the value.
+        let space = found.get(3).filter(|space| !space.is_empty());
+        let start = space.map_or(found.get(0).unwrap().end(), |space| space.start());
+        let quote = found.get(2).map(|quote| quote.as_str());
+        let inside = quote.and_then(|quote| Quote::opening(quote.as_bytes()));
+        let (word, closed) = words.end(start, inside.map(|(quote, _)| quote));
+        let rest = &input[start..];
+        let looser = |pattern: &Regex| pattern.find(rest).map_or(0, |value| start + value.end());
+        let (secret, other) = match found.get(1).map(|flag| flag.as_str()) {
+            // Without a `=`, this is the name of a cookie file. An escape can hide it.
+            Some("-b") => {
+                let value = &input[start..word];
+                let pair = value.contains('=') || value.contains("$'");
+                (pair, looser(&CURL_VALUE))
+            }
+            Some(_) => (true, looser(&CURL_VALUE)),
+            // This space also proves that the value ends with the word.
+            None if space.is_some() => (true, 0),
+            None => (true, looser(&COOKIE_PAIRS)),
+        };
+        let end = if secret {
+            word.max(other)
+        } else {
+            other.max(start)
+        };
+        if end > start {
+            output.push_str(&input[copied..start]);
+            output.push_str(MASK);
+            if let Some(quote) = quote.filter(|_| closed && end == word) {
+                output.push_str(quote.trim_start_matches('$'));
+            }
+            copied = end;
+        }
+        at = end.max(word);
+    }
+    (copied > 0).then(|| output + &input[copied..])
+}
+
+#[derive(Clone, Copy)]
+enum Quote {
+    Single,
+    Double,
+    /// `$'..'`, where a backslash can escape a quote.
+    Ansi,
+}
+
+impl Quote {
+    /// The quote that opens at the start of `text`, and its length.
+    fn opening(text: &[u8]) -> Option<(Self, usize)> {
+        Some(match text {
+            [b'\'', ..] => (Self::Single, 1),
+            [b'"', ..] => (Self::Double, 1),
+            [b'$', b'\'', ..] => (Self::Ansi, 2),
+            [b'$', b'"', ..] => (Self::Double, 2),
+            _ => return None,
+        })
+    }
+}
+
+/// Common servers accept no longer cookie headers. A quote that closes later probably
+/// belongs to other text, after a command that was cut off.
+const LONGEST_COOKIE: usize = 16 * 1024;
+
+/// Finds the ends of shell words. A word joins quoted parts, escaped characters and
+/// lines that end in a backslash.
+struct ShellWords<'a> {
+    text: &'a [u8],
+    /// The end of the last string that was searched for, for each kind of quote. A
+    /// quote of that kind before it would be escaped, so a string that begins there
+    /// ends at the same place. Repeated searches could take quadratic time.
+    closings: [usize; 3],
+}
+
+impl ShellWords<'_> {
+    /// Returns the end of the word, and whether all its quotes are closed. The word
+    /// can begin inside a quote.
+    fn end(&mut self, mut at: usize, inside: Option<Quote>) -> (usize, bool) {
+        let text = self.text;
+        // After an unquoted start, a missing quote is more likely than a new command.
+        let bare = inside.is_none() && Quote::opening(&text[at..]).is_none();
+        let mut open = inside;
+        loop {
+            if let Some(quote) = open {
+                let Some(end) = self.closing(at, quote) else {
+                    // An unclosed quote ends with the line.
+                    let line = text[at..]
+                        .iter()
+                        .position(|b| matches!(b, b'\r' | b'\n'))
+                        .unwrap_or(text.len() - at);
+                    return (at + line, false);
+                };
+                at = end;
+            }
+            open = None;
+            if let Some((quote, length)) = Quote::opening(&text[at..]) {
+                at += length;
+                open = Some(quote);
+                continue;
+            }
+            let length = match text.get(at) {
+                Some(b'\\') => self.escape(at),
+                Some(b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'`') if !bare => 0,
+                Some(b) if !b.is_ascii_whitespace() => 1,
+                _ => 0,
+            };
+            if length == 0 {
+                return (at, true);
+            }
+            at += length;
+        }
+    }
+
+    fn closing(&mut self, start: usize, quote: Quote) -> Option<usize> {
+        let closing = &mut self.closings[quote as usize];
+        if *closing <= start {
+            let mut at = start;
+            *closing = loop {
+                match self.text.get(at) {
+                    Some(b'\\') if !matches!(quote, Quote::Single) => at += 1,
+                    Some(b'"') if matches!(quote, Quote::Double) => break at + 1,
+                    Some(b'\'') if !matches!(quote, Quote::Double) => break at + 1,
+                    Some(_) => {}
+                    None => break usize::MAX,
+                }
+                at += 1;
+            };
+        }
+        Some(*closing).filter(|end| end - start <= LONGEST_COOKIE)
+    }
+
+    /// The length of the backslashes at `at` and what they escape, or zero if they
+    /// only lead to the next line and a new word begins there.
+    fn escape(&self, at: usize) -> usize {
+        let text = &self.text[at..];
+        let slashes = text.iter().take_while(|b| **b == b'\\').count();
+        let line = match &text[slashes..] {
+            [b'\r', b'\n', ..] => 2,
+            [b'\r' | b'\n', ..] => 1,
+            _ => 0,
+        };
+        match text.get(slashes + line) {
+            next if line > 0 => match next.is_none_or(u8::is_ascii_whitespace) {
+                true => 0,
+                false => slashes + line,
+            },
+            // The backslashes only escape each other.
+            Some(b'"' | b'\'') if slashes % 2 == 0 => slashes,
+            // Before a space their number says little, since JSON doubles them.
+            Some(_) => slashes + 1,
+            None => slashes,
+        }
+    }
+}
 
 fn mask(input: &str) -> Cow<'_, str> {
+    fn apply(text: &mut Cow<'_, str>, pattern: &Regex, kept: &str) {
+        if let Cow::Owned(masked) = pattern.replace_all(text, kept) {
+            *text = Cow::Owned(masked);
+        }
+    }
     let mut text = Cow::Borrowed(input);
-    let mut apply = |pattern: &Regex, kept: &str| {
-        if let Cow::Owned(masked) = pattern.replace_all(&text, kept) {
+    apply(&mut text, &PEM, MASK);
+    apply(&mut text, &URLS, "${1}${3}${5}[REDACTED]${2}${4}${6}");
+    apply(&mut text, &ENCODED_URLS, "${1}[REDACTED]${2}");
+    if input.contains("curl") {
+        if let Some(masked) = mask_curl(&text) {
             text = Cow::Owned(masked);
         }
-    };
-    apply(&PEM, MASK);
-    apply(&URLS, "${1}${3}${5}[REDACTED]${2}${4}${6}");
-    apply(&ENCODED_URLS, "${1}[REDACTED]${2}");
-    if input.contains("curl") {
-        apply(&CURL_COOKIE, "${1}[REDACTED]");
     }
-    apply(&SECRETS, "${1}${2}[REDACTED]${3}");
+    apply(&mut text, &SECRETS, "${1}${2}[REDACTED]${3}");
     text
 }
 
@@ -349,9 +589,12 @@ fn sanitize(v: &mut Value, hide_home: bool, depth: usize) {
             map.values_mut()
                 .for_each(|item| sanitize(item, hide_home, depth + 1));
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| sanitize(item, hide_home, depth + 1)),
+        Value::Array(items) => {
+            rest_of_keys(items);
+            items
+                .iter_mut()
+                .for_each(|item| sanitize(item, hide_home, depth + 1))
+        }
         Value::String(s)
             if hide_home || s.trim_start().starts_with(['{', '[', '"']) || contains_secret(s) =>
         {
@@ -629,6 +872,188 @@ mod tests {
             "Clear your cookies, then retry",
         ] {
             assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn redacts_curl_cookies_through_the_end_of_the_shell_word() {
+        for (input, expected) in [
+            // Escaped spaces.
+            (
+                r"curl -b sid=hidden1\ hidden2\;\ b=hidden3 u",
+                "curl -b [REDACTED] u",
+            ),
+            (
+                r"curl --cookie sid=hidden1\ hidden2 --cookie=a='hidden 3' u",
+                "curl --cookie [REDACTED] --cookie=[REDACTED] u",
+            ),
+            (
+                r"curl -H Cookie:\ a=hidden1\;\ b=hidden2 https://example.com",
+                "curl -H Cookie:[REDACTED] https://example.com",
+            ),
+            // Line breaks: inside quotes, and escaped within and before a word.
+            (
+                "curl -b 'a=hidden1;\n b=hidden2' \\\n  -H 'Accept: */*' u",
+                "curl -b [REDACTED] \\\n  -H 'Accept: */*' u",
+            ),
+            (
+                "curl -b \"a=hidden1;\r\nb=hidden2\" u",
+                "curl -b [REDACTED] u",
+            ),
+            (
+                "curl -b a=hidden1\\\nhidden2 -b \\\r\n  b=hidden3\\\r\nhidden4 u",
+                "curl -b [REDACTED] -b \\\r\n  [REDACTED] u",
+            ),
+            (
+                "curl -b 'a=hidden1'\\\n  -o out u",
+                "curl -b [REDACTED]\n  -o out u",
+            ),
+            (
+                "curl -H 'Cookie: a=hidden1;\n b=hidden2' -H \"cookie: c=hidden3\\\nhidden4\" u",
+                "curl -H 'Cookie: [REDACTED]' -H \"cookie: [REDACTED]\" u",
+            ),
+            (
+                "curl --header \\\n 'Cookie: a=hidden1;\nb=hidden2' u",
+                "curl --header \\\n 'Cookie: [REDACTED]' u",
+            ),
+            // ANSI-C quotes.
+            (
+                r"curl -b $'a=hidden1\'hidden2; b=hidden3\n' u",
+                "curl -b [REDACTED] u",
+            ),
+            (
+                r"curl --cookie $'a=hidden1\' hidden2' u",
+                "curl --cookie [REDACTED] u",
+            ),
+            (
+                r"curl -H $'Cookie: a=hidden1\'hidden2;\tb=hidden3' u",
+                "curl -H $'Cookie: [REDACTED]' u",
+            ),
+            (
+                r"curl -b a=hidden1$'\x20 hidden2'\ hidden3 u",
+                "curl -b [REDACTED] u",
+            ),
+            // An escape can hide what makes it a cookie.
+            (
+                r"curl -b $'a\x3dhidden1 hidden2' -H $'Cookie\x3a a=hidden3 b' u",
+                r"curl -b [REDACTED] -H $'Cookie\x3a [REDACTED]' u",
+            ),
+            // The usual way to put a single quote in a single-quoted string.
+            (
+                r"curl -b 'a=it'\''s hidden1; b=hidden2' u",
+                "curl -b [REDACTED] u",
+            ),
+            (
+                r#"curl -H 'Cookie: a=hidden1'\''hidden2'"; b=hidden3" u"#,
+                "curl -H 'Cookie: [REDACTED]' u",
+            ),
+            // Not valid shell input, but masked before and still is.
+            (
+                r#"curl -H "Cookie: a="hidden 1"; b=hidden2" u"#,
+                r#"curl -H "Cookie: [REDACTED]" u"#,
+            ),
+            (
+                "curl -H Cookie: a=hidden1; b=hidden2",
+                "curl -H Cookie: [REDACTED]",
+            ),
+            (
+                "curl -H 'Cookie: a=hidden1; b=hidden2\nnext line",
+                "curl -H 'Cookie: [REDACTED]\nnext line",
+            ),
+        ] {
+            assert_eq!(text(input), expected);
+            assert_eq!(text(expected), expected);
+        }
+        for plain in [
+            "curl -b 'my jar.txt' -H 'Accept: a=b' u",
+            "curl -b $JAR \\\n  -d a=b u",
+            "curl -b \\\n  jar.txt 'https://example.com/?a=b'",
+            "curl -H 'X-Cookie-Policy: a=b' u",
+        ] {
+            assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn a_cut_off_curl_command_does_not_hide_the_text_after_it() {
+        let log = "progress: copied file\n".repeat(10_000);
+        let input = format!("curl -b 'sid=hidden\n{log}status: job's done");
+        let expected = format!("curl -b [REDACTED]\n{log}status: job's done");
+        assert_eq!(text(&input), expected);
+    }
+
+    #[test]
+    fn masking_curl_cookies_stays_linear() {
+        for part in [
+            "curl -b 'a ",
+            "curl -b \"a\\\" ",
+            "curl -H \"Cookie: ",
+            "curl -b $'a=b\n",
+            "curl -b a=\\\"\n",
+            "curl -H Cookie:a=b\\",
+            "curl -b \"a=\\\"\n",
+        ] {
+            let line = part.repeat(40_000);
+            let start = std::time::Instant::now();
+            text(&line);
+            assert!(start.elapsed().as_secs() < 20, "{part}");
+        }
+    }
+
+    #[test]
+    fn redacts_private_keys_that_continue_in_the_next_block() {
+        let begin = "log\n-----BEGIN PRIVATE KEY-----\nhidden1";
+        let end = "hidden3\n-----END PRIVATE KEY-----\nafter";
+        for (mut blocks, expected) in [
+            (
+                json!([{"type": "text", "text": begin}, {"type": "image", "id": "kept"},
+                    {"type": "text", "text": "hidden2"}, {"type": "text", "text": end},
+                    {"type": "text", "text": "last"}]),
+                json!([{"type": "text", "text": "log\n[REDACTED]"}, {"type": "image", "id": "kept"},
+                    {"type": "text", "text": "[REDACTED]"}, {"type": "text", "text": "[REDACTED]\nafter"},
+                    {"type": "text", "text": "last"}]),
+            ),
+            // JSON blocks, with the key inside a string of each.
+            (
+                json!([
+                    json!({"out": begin}).to_string(),
+                    json!({"out": "hidden2"}).to_string(),
+                    json!({"out": end, "password": "hidden4"}).to_string(),
+                    r#"{"ok":true}"#
+                ]),
+                json!([
+                    r#"{"out":"log\n[REDACTED]"}"#,
+                    "[REDACTED]",
+                    "[REDACTED]",
+                    r#"{"ok":true}"#
+                ]),
+            ),
+            // An array inside JSON, where an escape hides the first mark.
+            (
+                json!([
+                    r#"["\u002d----BEGIN PRIVATE KEY-----\nhidden1","hidden2\n-----END PRIVATE KEY-----"]"#
+                ]),
+                json!([r#"["[REDACTED]","[REDACTED]"]"#]),
+            ),
+            // The block that ends one key begins another.
+            (
+                json!([begin, format!("{end}\n{begin}"), end]),
+                json!([
+                    "log\n[REDACTED]",
+                    "[REDACTED]\nafter\nlog\n[REDACTED]",
+                    "[REDACTED]\nafter"
+                ]),
+            ),
+            // Complete keys and other lists stay as they were.
+            (
+                json!([format!("{begin}\n{end}"), "next", {"text": 1}, 2]),
+                json!(["log\n[REDACTED]\nafter", "next", {"text": 1}, 2]),
+            ),
+        ] {
+            value(&mut blocks);
+            assert_eq!(blocks, expected);
+            value(&mut blocks);
+            assert_eq!(blocks, expected);
         }
     }
 
