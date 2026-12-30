@@ -66,7 +66,7 @@ pnpm --dir ui install --frozen-lockfile
 pnpm dlx @tauri-apps/cli@2 build --bundles app
 ```
 
-- Output bundle: `target/release/bundle/macos/Stratum.app` (application identifier `app.stratum.desktop`, icon `src-tauri/icons/icon.icns`).
+- Output bundle: `target/release/bundle/macos/Stratum.app` (application identifier `io.github.masayanai.stratum`, icon `src-tauri/icons/icon.icns`).
 - To build a `.dmg` installer as well, run `pnpm dlx @tauri-apps/cli@2 build` (or `--bundles dmg`).
 - To run an unsigned local build without Gatekeeper prompts on your own machine, apply an ad-hoc signature and copy it to `/Applications`:
   ```sh
@@ -105,7 +105,7 @@ cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-pro
 
 | Area | macOS | Windows | Linux |
 | --- | --- | --- | --- |
-| **SQLite index path** | `~/Library/Application Support/app.stratum.desktop/stratum.sqlite3` | `%LOCALAPPDATA%\app.stratum.desktop\stratum.sqlite3` | `$XDG_DATA_HOME/app.stratum.desktop/stratum.sqlite3` (fallback `~/.local/share/...`) |
+| **SQLite index path** | `~/Library/Application Support/io.github.masayanai.stratum/stratum.sqlite3` | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3` (fallback `~/.local/share/...`) |
 | **Home directory (`home_dir`)** | `$HOME` | `%USERPROFILE%`, then `%HOMEDRIVE%%HOMEPATH%` | `$HOME` |
 | **File & root identity** | POSIX `(dev, ino)` | `winapi-util` `(volume_serial_number, file_index)` | POSIX `(dev, ino)` |
 | **Path normalization** | Preserves `/` root, trims trailing `/` | Strips `\\?\` and `\\?\UNC\`, normalizes `\` to `/`, preserves `C:/` and `//server/share` | Preserves `/` root, trims trailing `/` |

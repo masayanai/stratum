@@ -467,9 +467,12 @@ fn normalized_arguments(arguments: Option<&Value>) -> Option<Value> {
 
 fn is_subagent_tool(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("subagent")
-        || name.contains("delegat")
-        || matches!(name.as_str(), "agent" | "task" | "spawn" | "spawn_agent")
+    // Tools that poll, message or stop a subagent do not start one.
+    util::tool_category(&name) == stratum_types::ToolCategory::Subagent
+        || matches!(
+            name.as_str(),
+            "spawn" | "delegate_task" | "delegate_subagent"
+        )
 }
 
 fn explicit_child_id(value: &Value) -> Option<String> {
@@ -761,6 +764,22 @@ mod tests {
         assert_eq!(spawn.child_session_id, "dsh:native-child");
         assert_eq!(spawn.relation, Relation::NativeSubagent);
         assert_eq!(spawn.parent_event_index, 0);
+    }
+
+    #[test]
+    fn polling_a_subagent_is_not_a_delegation() {
+        let (_directory, path) = compressed_records(&[
+            json!({"type":"session","id":"parent","version":3}),
+            json!({"type":"tool/call","data":{"callId":"poll","name":"get_command_or_subagent_output","arguments":{}}}),
+            json!({"type":"tool/result","data":{"message":{"source":{"callId":"poll"},"content":"{\"session_id\":\"worker\"}"}}}),
+        ]);
+        let batch = DeepSeekHarnessAdapter.parse(&path, 0, &[]).unwrap();
+        let session = &batch.sessions[0];
+        assert_eq!(session.summary.subagent_count, 0);
+        assert!(!session
+            .events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::SubagentSpawn { .. })));
     }
 
     #[test]

@@ -40,9 +40,9 @@ Stratum は **macOS**（`.app`、`.dmg`）、**Windows 10 と 11**（`.exe`、MS
 
 | プラットフォーム | ローカル SQLite 索引ファイル |
 | --- | --- |
-| **macOS** | `~/Library/Application Support/app.stratum.desktop/stratum.sqlite3` |
-| **Windows** | `%LOCALAPPDATA%\app.stratum.desktop\stratum.sqlite3` |
-| **Linux** | `$XDG_DATA_HOME/app.stratum.desktop/stratum.sqlite3`（未設定時は `~/.local/share/app.stratum.desktop/stratum.sqlite3`） |
+| **macOS** | `~/Library/Application Support/io.github.masayanai.stratum/stratum.sqlite3` |
+| **Windows** | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` |
+| **Linux** | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3`（未設定時は `~/.local/share/io.github.masayanai.stratum/stratum.sqlite3`） |
 
 起動時に古いバージョンの索引を検出すると、スキーマ `user_version = 4` へインプレース移行する。索引ファイルにはプロンプト、ツール出力、インポート済みデータが含まれるため、機密情報を含むローカルデータとして取り扱う必要がある。
 

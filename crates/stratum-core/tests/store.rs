@@ -618,18 +618,142 @@ fn store_export_preserves_long_message_fields_and_redacts_after_recovery() -> Re
 
 #[test]
 fn shell_session_flags_resolve_exact_children_without_output() -> Result<()> {
-    for flag in ["--session-id 'actual'", "--session=actual", "-s actual"] {
+    // `--session-id` creates a session, so an older one with that ID is unrelated.
+    let id = "00000000-0000-4000-8000-00000000000a";
+    for (flag, older) in [
+        (format!("--session-id '{id}'"), false),
+        (format!("--resume {id}"), true),
+        (format!("--resume={}", id.to_uppercase()), true),
+    ] {
         let mut store = Store::open(":memory:")?;
         let mut parent = caller(&format!("cd ../repo && claude -p {flag}"));
         parent.summary.harness = HarnessKind::DeepseekHarness;
         parent.summary.id = "dsh:parent".into();
         store.upsert_sessions(&[parent, candidate(HarnessKind::ClaudeCode, "guess", 100_000)])?;
         assert!(store.get_lineage_tree("dsh:parent")?.edges.is_empty());
-        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, "actual", 1)])?;
+        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, id, 1)])?;
+        let edges = store.get_lineage_tree("dsh:parent")?.edges;
+        assert_eq!(edges.len(), usize::from(older), "{flag}");
+        store.upsert_sessions(&[candidate(HarnessKind::ClaudeCode, id, 101_000)])?;
         let edges = store.get_lineage_tree("dsh:parent")?.edges;
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].child_session_id, "claude:actual");
+        assert_eq!(edges[0].child_session_id, format!("claude:{id}"));
         assert_eq!(edges[0].confidence, 1.0);
+    }
+    Ok(())
+}
+
+fn printed(text: &str) -> TrajectoryEvent {
+    event(
+        5,
+        EventKind::ToolResult {
+            call_id: "a".into(),
+            tool_name: "Bash".into(),
+            is_error: false,
+            exit_code: Some(0),
+            output_preview: text.into(),
+            output_byte_len: text.len(),
+            has_more: false,
+            diff_preview: None,
+        },
+    )
+}
+
+#[test]
+fn printed_ids_never_link_sessions_that_started_before_the_call() -> Result<()> {
+    // The call starts at 100 s and output from it may name any session.
+    // A log without timestamps reports zero, which proves nothing.
+    for (started, linked) in [(94_999, false), (95_000, true), (130_000, true), (0, true)] {
+        for parent_first in [true, false] {
+            let mut store = Store::open(":memory:")?;
+            let mut parent = caller("cd ../repo && codex exec");
+            parent.events.push(printed("session id: seen"));
+            let child = candidate(HarnessKind::Codex, "seen", started);
+            let order = if parent_first {
+                [parent, child]
+            } else {
+                [child, parent]
+            };
+            for session in order {
+                store.upsert_sessions(&[session])?;
+            }
+            let edges = store.get_lineage_tree("codex:parent")?.edges;
+            assert_eq!(edges.len(), usize::from(linked), "{started}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_resumed_session_may_be_older_whatever_else_the_command_prints() -> Result<()> {
+    let id = "00000000-0000-4000-8000-00000000000b";
+    let upper = id.to_uppercase();
+    for (target, output, child) in [
+        (id, format!("session id: {id}"), Some(id)),
+        (&upper, format!("session id: {id}"), Some(id)),
+        (id, format!("/logs/rollout-{id}.jsonl"), Some(id)),
+        (id, format!("/{id}/rollout-other.jsonl"), Some(id)),
+        (id, "no id here".into(), Some(id)),
+        (id, "session id: other".into(), Some(id)),
+        ("--last", "session id: other".into(), Some("other")),
+        ("--last", "no id here".into(), None),
+    ] {
+        let mut store = Store::open(":memory:")?;
+        let mut elsewhere = candidate(HarnessKind::Codex, "elsewhere", 1);
+        elsewhere.summary.source_path = format!("/{id}/rollout-other.jsonl");
+        let mut parent = caller(&format!(
+            "cd ../repo && codex exec resume {target} 'continue'"
+        ));
+        parent.events.push(printed(&output));
+        store.upsert_sessions(&[
+            parent,
+            candidate(HarnessKind::Codex, id, 1),
+            candidate(HarnessKind::Codex, "other", 1),
+            // A resumed session is never one that only just started.
+            candidate(HarnessKind::Codex, "nearby", 101_000),
+            elsewhere,
+        ])?;
+        let edges = store.get_lineage_tree("codex:parent")?.edges;
+        let linked: Vec<_> = edges.iter().map(|e| &e.child_session_id[6..]).collect();
+        assert_eq!(linked, Vec::from_iter(child), "{output}");
+    }
+    // Claude can continue a session under a new ID, but not under an old one.
+    for (started, linked) in [(1, false), (101_000, true)] {
+        let mut store = Store::open(":memory:")?;
+        let mut parent = caller(&format!("claude -p --resume {id} 'continue'"));
+        parent.events.push(printed("session_id: other"));
+        store.upsert_sessions(&[
+            parent,
+            candidate(HarnessKind::ClaudeCode, id, 1),
+            candidate(HarnessKind::ClaudeCode, "other", started),
+        ])?;
+        let edges = store.get_lineage_tree("codex:parent")?.edges;
+        assert_eq!(edges.len(), usize::from(linked));
+        assert!(edges.iter().all(|e| e.child_session_id == "claude:other"));
+    }
+    // A fork gets a new ID, but its log can start with older, copied messages.
+    let mut store = Store::open(":memory:")?;
+    let mut parent = caller("opencode run --session ses_original --fork 'continue'");
+    parent.events.push(printed("\"sessionID\":\"ses_fork\""));
+    store.upsert_sessions(&[
+        parent,
+        candidate(HarnessKind::OpenCode, "ses_original", 1),
+        candidate(HarnessKind::OpenCode, "ses_fork", 1),
+    ])?;
+    let edges = store.get_lineage_tree("codex:parent")?.edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].child_session_id, "opencode:ses_fork");
+    Ok(())
+}
+
+#[test]
+fn help_output_is_not_a_launch() -> Result<()> {
+    for command in ["codex exec --help", "codex exec -h; codex --version"] {
+        let mut store = Store::open(":memory:")?;
+        let mut parent = caller(&format!("cd ../repo && {command}"));
+        parent.events.push(printed("session id: nearby"));
+        store.upsert_sessions(&[parent, candidate(HarnessKind::Codex, "nearby", 101_000)])?;
+        assert!(store.get_lineage_tree("codex:parent")?.edges.is_empty());
     }
     Ok(())
 }

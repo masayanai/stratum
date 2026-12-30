@@ -66,7 +66,7 @@ pnpm --dir ui install --frozen-lockfile
 pnpm dlx @tauri-apps/cli@2 build --bundles app
 ```
 
-- 出力バンドルは `target/release/bundle/macos/Stratum.app` である（アプリ識別子 `app.stratum.desktop`、アイコン `src-tauri/icons/icon.icns`）。
+- 出力バンドルは `target/release/bundle/macos/Stratum.app` である（アプリ識別子 `io.github.masayanai.stratum`、アイコン `src-tauri/icons/icon.icns`）。
 - `.dmg` インストーラを作成する場合は `pnpm dlx @tauri-apps/cli@2 build`（または `--bundles dmg`）を実行する。
 - 未署名のローカルビルドを手元の端末で実行する場合は、アドホック署名を付与して `/Applications` へ配置する。
   ```sh
@@ -107,7 +107,7 @@ cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-pro
 
 | 項目 | macOS | Windows | Linux |
 | --- | --- | --- | --- |
-| **SQLite 索引の保存先** | `~/Library/Application Support/app.stratum.desktop/stratum.sqlite3` | `%LOCALAPPDATA%\app.stratum.desktop\stratum.sqlite3` | `$XDG_DATA_HOME/app.stratum.desktop/stratum.sqlite3`（未設定時は `~/.local/share/...`） |
+| **SQLite 索引の保存先** | `~/Library/Application Support/io.github.masayanai.stratum/stratum.sqlite3` | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3`（未設定時は `~/.local/share/...`） |
 | **ホームディレクトリ（`home_dir`）** | `$HOME` | `%USERPROFILE%`、次に `%HOMEDRIVE%%HOMEPATH%` | `$HOME` |
 | **ファイルとディレクトリの識別子** | POSIX `(dev, ino)` | `winapi-util` の `(volume_serial_number, file_index)` | POSIX `(dev, ino)` |
 | **パス正規化** | `/` ルートを保持し末尾 `/` を除去 | `\\?\` と `\\?\UNC\` を除去して `\` を `/` へ変換し、`C:/` と `//server/share` を保持 | `/` ルートを保持し末尾 `/` を除去 |

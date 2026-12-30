@@ -17,14 +17,15 @@ static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"((?:[a-zA-Z]:)?[\\/][^\s"']*[\\/]rollout-[^\s"']+\.jsonl)"#).unwrap()
 });
 
+/// Returns true when a result shows that a counted spawn never started a child.
 pub(crate) fn record(
     tx: &Connection,
     s: &SessionSummary,
     e: &TrajectoryEvent,
     payload: &EventFullPayload,
-) -> Result<()> {
+) -> Result<bool> {
     if s.source_kind != SourceKind::Local {
-        return Ok(());
+        return Ok(false);
     }
     match &e.kind {
         EventKind::ToolCall {
@@ -36,6 +37,7 @@ pub(crate) fn record(
             ..
         } => {
             let native = *category == ToolCategory::Subagent;
+            let mut continues = Continues::Nothing;
             let hint = if native {
                 SpawnHint {
                     harness: s.harness,
@@ -49,25 +51,27 @@ pub(crate) fn record(
                     payload.arguments.as_deref().unwrap_or(arguments_preview),
                 )
                 .unwrap_or_default();
-                let Some(hint) = SpawnHint::from_shell(command.as_deref(), &args, s.cwd.as_deref())
+                let Some(launch) = ShellLaunch::parse(command.as_deref(), &args, s.cwd.as_deref())
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
-                hint
+                continues = launch.continues;
+                launch.hint
             } else {
-                return Ok(());
+                return Ok(false);
             };
             let end = e
                 .timestamp_ms
                 .map(|t| t.saturating_add(e.duration_ms.unwrap_or_default().max(0)));
             tx.execute(
-                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured)
-                VALUES(?,?,?,json_extract(?,'$'),?,?,?,?,?,?)",
-                params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id])?;
+                "INSERT INTO invocations(parent_id,event_index,call_id,target,native,cwd,model,start_ms,end_ms,captured,continues)
+                VALUES(?1,?2,?3,json_extract(?4,'$'),?5,?6,?7,?8,?9,?10,?11)",
+                params![s.id,e.index,call_id,serde_json::to_string(&hint.harness)?,native,hint.cwd,hint.model,e.timestamp_ms,end,hint.native_id,continues as i64])?;
         }
         EventKind::ToolResult {
             call_id,
             output_preview,
+            is_error,
             ..
         } if !call_id.is_empty() => {
             let Some(native) = tx
@@ -75,31 +79,61 @@ pub(crate) fn record(
                 .query_row(params![s.id, call_id], |r| r.get::<_, bool>(0))
                 .optional()?
             else {
-                return Ok(());
+                return Ok(false);
             };
             let out = payload.output.as_deref().unwrap_or(output_preview);
-            let captured = if native {
-                payload
-                    .raw
-                    .as_ref()
-                    .and_then(|r| r["agentId"].as_str())
-                    .or_else(|| AGENT_ID.captures(out).map(|c| c.get(1).unwrap().as_str()))
-            } else {
-                None
+            let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
+            let agent = agent.filter(|_| native);
+            let failed = s.harness == HarnessKind::ClaudeCode && native && *is_error;
+            let printed = || AGENT_ID.captures(out).filter(|_| native);
+            let captured = agent
+                .map(str::to_owned)
+                .or_else(|| printed().map(|c| c[1].to_owned()));
+            // The text of a failed call can mention any session.
+            let captured = captured.or_else(|| {
+                if failed {
+                    return None;
+                }
+                let id = SESSION_ID.captures(out).map(|c| c[1].to_owned());
+                id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
+            });
+            // Claude reports the agent ID of every child it starts. An error
+            // without one normally means the call was denied or invalid. Keep
+            // the row: a fork can still prove otherwise, before or after this.
+            if failed && captured.is_none() {
+                let changed = tx.execute(
+                    "UPDATE invocations SET end_ms=coalesce(?,end_ms), uncounted=1
+                    WHERE parent_id=? AND call_id=? AND uncounted=0 AND captured IS NULL",
+                    params![e.timestamp_ms, s.id, call_id],
+                )?;
+                return Ok(changed > 0);
             }
-            .or_else(|| SESSION_ID.captures(out).map(|c| c.get(1).unwrap().as_str()))
-            .map(str::to_owned)
-            .or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])));
+            // Codex continues the session that the command named, whatever else it
+            // prints. Others may continue it under a new ID, which then has to
+            // belong to a session that this call started.
             tx.execute(
-                "UPDATE invocations SET end_ms=coalesce(?,end_ms), captured=coalesce(?,captured)
-                WHERE parent_id=? AND call_id=?",
-                params![e.timestamp_ms, captured, s.id, call_id],
+                "UPDATE invocations SET end_ms=coalesce(?1,end_ms),
+                    captured=CASE WHEN continues=?5 AND target='codex' THEN captured
+                        ELSE coalesce(?2,captured) END,
+                    continues=CASE WHEN continues=?5 AND target<>'codex'
+                        AND lower(?2)<>lower(captured) THEN 0 ELSE continues END
+                WHERE parent_id=?3 AND call_id=?4",
+                params![
+                    e.timestamp_ms,
+                    captured,
+                    s.id,
+                    call_id,
+                    Continues::Named as i64
+                ],
             )?;
         }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
+
+// Clocks and log writers can disagree slightly about when a child started.
+const EARLY_MS: i64 = 5000;
 
 struct Invocation {
     parent: String,
@@ -111,6 +145,8 @@ struct Invocation {
     start: Option<i64>,
     end: Option<i64>,
     captured: Option<String>,
+    continues: bool,
+    uncounted: i64,
 }
 
 impl Invocation {
@@ -131,15 +167,29 @@ impl Invocation {
             // An explicit ID rules out a conflicting heuristic, even before that child arrives.
             let child = tx
                 .query_row(
-                    "SELECT id FROM sessions WHERE harness=?1 AND id<>?2 AND source_kind='local'
+                    "SELECT id,started_at_ms FROM sessions WHERE harness=?1 AND id<>?2 AND source_kind='local'
                      AND pk IN (SELECT pk FROM sessions WHERE summary ->> 'native_id'=?3
                                 UNION ALL SELECT pk FROM sessions WHERE source_path=?3
                                 UNION ALL SELECT pk FROM sessions WHERE rollout_path=?3)",
                     params![self.target, self.parent, id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?;
-            let Some(child) = child else { return Ok(None) };
+            let Some((child, started)) = child else {
+                return Ok(None);
+            };
+            // A command can print the ID of any earlier session, such as when
+            // it searches old logs. It cannot have launched that session.
+            // Zero means that the child's log has no usable timestamp.
+            if !self.native
+                && !self.continues
+                && started != 0
+                && self
+                    .start
+                    .is_some_and(|start| started < start.saturating_sub(EARLY_MS))
+            {
+                return Ok(None);
+            }
             edge.child_session_id = child;
             edge.evidence_reason = format!(
                 "Matched {} {} in tool invocation",
@@ -179,6 +229,10 @@ impl Invocation {
                 "Claude fork-context-ref matched parent session and Agent message UUID".into();
             return Ok(Some(edge));
         }
+        // `codex exec resume` never starts a new session.
+        if self.continues && self.target == "codex" {
+            return Ok(None);
+        }
         let (Some(start), Some(end), Some(cwd)) = (self.start, self.end, self.cwd.as_deref())
         else {
             return Ok(None);
@@ -191,7 +245,7 @@ impl Invocation {
         let mut rows = candidates.query(params![
             self.target,
             self.parent,
-            start.saturating_sub(5000),
+            start.saturating_sub(EARLY_MS),
             end.saturating_add(30000)
         ])?;
         let mut ambiguous = false;
@@ -232,6 +286,25 @@ impl Invocation {
     }
 }
 
+// The call failed without naming a child, so its count was removed. The child's
+// own log can still prove that it started, until another fork makes that unclear.
+fn recount(tx: &Transaction<'_>, call: &Invocation, change: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE sessions SET summary=json_set(summary,'$.subagent_count',max(0,subagent_count+?)) WHERE id=?",
+        params![change, call.parent],
+    )?;
+    tx.execute(
+        "UPDATE session_analytics SET profile=NULL,insights=NULL
+         WHERE session_pk=(SELECT pk FROM sessions WHERE id=?)",
+        [&call.parent],
+    )?;
+    tx.execute(
+        "UPDATE invocations SET uncounted=? WHERE parent_id=? AND event_index=?",
+        params![if change > 0 { 2 } else { 1 }, call.parent, call.index],
+    )?;
+    Ok(())
+}
+
 // Reconsider both directions, including a child discovered before its caller,
 // a result appended later, and new candidates that invalidate an earlier guess.
 pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
@@ -244,7 +317,7 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             SELECT id,harness,summary ->> 'native_id' AS native_id,source_path,rollout_path,started_at_ms,parent_id
             FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND source_kind='local'
          )
-         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured FROM invocations
+         SELECT parent_id,event_index,target,native,cwd,model,start_ms,end_ms,captured,continues<>0,uncounted FROM invocations
          WHERE rowid IN (
             SELECT i.rowid FROM touched s JOIN invocations i ON i.parent_id=s.id
             UNION ALL SELECT i.rowid FROM touched s JOIN invocations i ON i.child_id=s.id
@@ -269,6 +342,8 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
                 start: r.get(6)?,
                 end: r.get(7)?,
                 captured: r.get(8)?,
+                continues: r.get(9)?,
+                uncounted: r.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -277,6 +352,11 @@ pub(crate) fn resolve(tx: &Transaction<'_>, ids: &[String]) -> Result<()> {
             .resolve(tx)?
             .map(|edge| serde_json::to_string(&edge))
             .transpose()?;
+        match (call.uncounted, edge.is_some()) {
+            (1, true) => recount(tx, &call, 1)?,
+            (2, false) => recount(tx, &call, -1)?,
+            _ => {}
+        }
         tx.execute(
             "UPDATE invocations SET edge=? WHERE parent_id=? AND event_index=?",
             params![edge, call.parent, call.index],

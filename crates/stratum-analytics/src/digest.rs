@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use stratum_types::{
-    Anomaly, CognitivePhase, EventKind, SessionStatus, SessionSummary, ToolCategory,
+    Anomaly, CognitivePhase, EventKind, SessionStatus, SessionSummary, SourceKind, ToolCategory,
     TrajectoryEvent,
 };
 
@@ -73,7 +73,12 @@ pub(crate) fn build_digest_and_speech(
     reasoning_cnt = reasoning_cnt.max(s.reasoning_step_count);
     tool_calls = tool_calls.max(s.tool_call_count);
     error_cnt = error_cnt.max(s.error_count);
-    let delegations = s.subagent_count.max(subagent_cnt);
+    // The index corrects this count when a spawn was denied, unlike the events.
+    let delegations = if s.source_kind == SourceKind::Local {
+        s.subagent_count
+    } else {
+        s.subagent_count.max(subagent_cnt)
+    };
 
     // Sentence 1: Goal & step volume
     let raw_goal = if !s.title.trim().is_empty() && s.title.trim() != s.native_id {

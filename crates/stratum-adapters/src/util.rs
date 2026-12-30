@@ -133,9 +133,26 @@ pub(crate) fn json_text(value: Option<&Value>) -> String {
 
 pub(crate) fn tool_category(name: &str) -> ToolCategory {
     let name = name.to_ascii_lowercase();
-    if name.contains("subagent")
-        || matches!(name.as_str(), "agent" | "task" | "spawn_agent" | "delegate")
-    {
+    // Match spawning tools exactly. Harnesses also name tools that report back
+    // from, wait for or stop a subagent. An MCP tool named only `task` or `agent`
+    // may do anything.
+    let tool = match name.rsplit_once("__") {
+        Some((_, tool)) if !matches!(tool, "agent" | "task" | "delegate") => tool,
+        _ => &name,
+    };
+    if matches!(
+        tool,
+        "agent"
+            | "task"
+            | "delegate"
+            | "spawn_agent"
+            | "spawn_subagent"
+            | "subagent"
+            | "subagent_fork"
+            | "subagent_spawn"
+            | "run_subagent"
+            | "runsubagent"
+    ) {
         ToolCategory::Subagent
     } else if matches!(name.as_str(), "exec" | "run" | "execute" | "terminal")
         || name.contains("command")

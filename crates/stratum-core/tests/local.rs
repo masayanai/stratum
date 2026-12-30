@@ -426,3 +426,291 @@ fn larger_replacement_is_not_an_append() -> Result<()> {
     );
     Ok(())
 }
+
+fn claude_row(agent: Option<&str>, second: u32, kind: &str, block: serde_json::Value) -> String {
+    let mut row = serde_json::json!({
+        "type": kind, "sessionId": "lead", "cwd": "/demo",
+        "timestamp": format!("2026-01-01T00:00:{second:02}Z"),
+        "message": {"content": [block]}
+    });
+    if let Some(agent) = agent {
+        row["agentId"] = agent.into();
+        row["isSidechain"] = true.into();
+    }
+    format!("{row}\n")
+}
+
+fn tool_use(id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({"type":"tool_use","id":id,"name":name,"input":{"message":"example"}})
+}
+
+fn tool_result(id: &str, error: bool) -> serde_json::Value {
+    serde_json::json!({"type":"tool_result","tool_use_id":id,"content":"example","is_error":error})
+}
+
+fn prompt() -> serde_json::Value {
+    serde_json::json!({"type":"text","text":"Do the work."})
+}
+
+/// Claude's adapter, requiring every read after the first to be an append.
+struct Appending(ClaudeCode, std::sync::atomic::AtomicBool);
+
+impl Appending {
+    fn new(root: &std::path::Path) -> Self {
+        Self(ClaudeCode(root.into()), false.into())
+    }
+}
+
+impl HarnessAdapter for Appending {
+    fn harness(&self) -> HarnessKind {
+        self.0.harness()
+    }
+    fn supports_append(&self) -> bool {
+        self.0.supports_append()
+    }
+    fn discover(&self) -> Result<Vec<std::path::PathBuf>> {
+        self.0.discover()
+    }
+    fn parse(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+        previous: &[SessionSummary],
+    ) -> Result<ParseBatch> {
+        let again = self.1.swap(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(offset > 0, again, "expected an append");
+        self.0.parse(path, offset, previous)
+    }
+}
+
+#[test]
+fn a_denied_agent_call_is_not_counted_even_when_the_result_is_appended() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("lead.jsonl");
+    let adapter = Appending::new(dir.path());
+    let start = claude_row(None, 1, "user", prompt())
+        + &claude_row(None, 2, "assistant", tool_use("denied", "Agent"))
+        + &claude_row(None, 3, "assistant", tool_use("started", "Agent"));
+    let mut denied = tool_result("denied", true);
+    denied["content"] = "Permission denied for session_id: lead".into();
+    let results = claude_row(None, 4, "user", denied)
+        + &claude_row(None, 5, "user", tool_result("started", false));
+    let later = claude_row(None, 6, "assistant", prompt());
+    let mut store = Store::open(":memory:")?;
+    let mut data = String::new();
+    for (chunk, count) in [(&start, 2), (&results, 1), (&later, 1)] {
+        data += chunk;
+        fs::write(&path, &data)?;
+        store.sync_file(&adapter, &path, false)?;
+        let summary = store.session_for_export("claude:lead")?.summary;
+        assert_eq!(summary.subagent_count, count);
+    }
+    // A full read gives the same count, and the digest repeats it.
+    store.sync_file(&adapter.0, &path, true)?;
+    let detail = store.get_session_detail("claude:lead", &stratum_analytics::Engine)?;
+    assert_eq!(detail.summary.subagent_count, 1);
+    assert!(detail
+        .insights
+        .digest
+        .to_lowercase()
+        .contains("delegated 1 child"));
+    Ok(())
+}
+
+#[test]
+fn handbacks_and_copied_fork_calls_are_not_spawns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = Appending::new(dir.path());
+    let fork = "\n{\"type\":\"fork-context-ref\",\"agentId\":\"fork\",\"parentSessionId\":\"lead\",\"parentLastUuid\":\"x\"}\n";
+    let agent = Some("fork");
+    let copied = claude_row(agent, 2, "assistant", tool_use("call", "Agent"))
+        + &claude_row(agent, 2, "user", tool_result("call", false));
+    // A title or a prompt that equals the ID must not hide where the prompt is.
+    let named = serde_json::json!({"type":"text","text":"fork"});
+    let title = "{\"type\":\"custom-title\",\"agentId\":\"fork\",\"customTitle\":\"Named\"}\n";
+    let copied = format!("{title}{copied}");
+    let rest = claude_row(agent, 3, "user", named)
+        + &claude_row(agent, 4, "assistant", tool_use("back", "SubagentHandback"));
+    let path = dir.path().join("agent-fork.jsonl");
+    let mut store = Store::open(":memory:")?;
+    // The copied call may arrive in a later read than what precedes it.
+    let thought = serde_json::json!({"type":"thinking","thinking":"Split the work."});
+    let empty = serde_json::json!({"type":"text","text":""});
+    let empty = claude_row(agent, 1, "user", empty);
+    let thought = claude_row(agent, 1, "assistant", thought);
+    let mut data = String::new();
+    for chunk in [fork, &thought, &empty, &copied, &rest] {
+        data += chunk;
+        fs::write(&path, &data)?;
+        store.sync_file(&adapter, &path, false)?;
+    }
+    let session = store.session_for_export("claude:fork")?;
+    assert_eq!(session.summary.tool_call_count, 2);
+    assert_eq!(session.summary.subagent_count, 0);
+    // Its own spawn after the prompt still counts.
+    data += &claude_row(agent, 5, "assistant", tool_use("own", "Agent"));
+    fs::write(&path, &data)?;
+    store.sync_file(&adapter, &path, false)?;
+    let session = store.session_for_export("claude:fork")?;
+    assert_eq!(session.summary.subagent_count, 1);
+    Ok(())
+}
+
+#[test]
+fn a_failed_call_counts_once_its_fork_proves_it_started_in_any_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = ClaudeCode(dir.path().into());
+    let parent = dir.path().join("review.jsonl");
+    let child = dir.path().join("agent-reader.jsonl");
+    // The error arrives without the agent ID that a started child reports.
+    let failed = CLAUDE
+        .replace("\"toolUseResult\":{\"agentId\":\"reader\"},", "")
+        .replace(
+            "\"tool_use_id\":\"call-b\"",
+            "\"is_error\":true,\"tool_use_id\":\"call-b\"",
+        );
+    assert_ne!(failed, CLAUDE);
+    let before = &failed[..failed.find("\"is_error\"").unwrap()];
+    fs::write(&child, CHILD)?;
+    for order in [
+        ["child", "call", "all"],
+        ["call", "all", "child"],
+        ["call", "child", "all"],
+    ] {
+        let mut store = Store::open(":memory:")?;
+        for step in order {
+            match step {
+                "child" => store.sync_file(&adapter, &child, false)?,
+                "call" => {
+                    fs::write(&parent, before)?;
+                    store.sync_file(&adapter, &parent, false)?
+                }
+                _ => {
+                    fs::write(&parent, &failed)?;
+                    store.sync_file(&adapter, &parent, false)?
+                }
+            };
+        }
+        // Rereading either side must not count the child twice.
+        for path in [None, Some(&child), Some(&parent), Some(&child)] {
+            if let Some(path) = path {
+                store.sync_file(&adapter, path, true)?;
+            }
+            let tree = store.get_lineage_tree("claude:review")?;
+            assert_eq!(tree.edges.len(), 1, "{order:?}");
+            let summary = store.session_for_export("claude:review")?.summary;
+            assert_eq!(summary.subagent_count, 1, "{order:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn two_forks_of_a_failed_call_are_ambiguous_in_any_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = ClaudeCode(dir.path().into());
+    let failed = CLAUDE
+        .replace("\"toolUseResult\":{\"agentId\":\"reader\"},", "")
+        .replace(
+            "\"tool_use_id\":\"call-b\"",
+            "\"is_error\":true,\"tool_use_id\":\"call-b\"",
+        );
+    let mut paths = vec![];
+    for (name, data) in [
+        ("review", failed),
+        ("agent-reader", CHILD.into()),
+        ("agent-other", CHILD.replace("reader", "other")),
+    ] {
+        paths.push(dir.path().join(format!("{name}.jsonl")));
+        fs::write(paths.last().unwrap(), data)?;
+    }
+    for order in [[0, 1, 2], [1, 2, 0], [1, 0, 2]] {
+        let mut store = Store::open(":memory:")?;
+        for i in order {
+            store.sync_file(&adapter, &paths[i], false)?;
+        }
+        let summary = store.session_for_export("claude:review")?.summary;
+        assert_eq!(summary.subagent_count, 0, "{order:?}");
+        let edges = store.get_lineage_tree("claude:review")?.edges;
+        assert!(edges.is_empty(), "{order:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_its_own_prompt_ends_the_history_a_fork_copied() -> Result<()> {
+    let id = "00000000-0000-4000-8000-00000000000c";
+    let dir = tempfile::tempdir()?;
+    let adapter = Appending::new(dir.path());
+    let path = dir.path().join(format!("{id}.jsonl"));
+    let own =
+        |row: String| row.replace("\"sessionId\":\"lead\"", &format!("\"sessionId\":\"{id}\""));
+    let fork = format!(
+        "{{\"type\":\"fork-context-ref\",\"sessionId\":\"{id}\",\"parentLastUuid\":\"x\"}}\n"
+    );
+    let text = serde_json::json!({"type":"text","text":"Copied"});
+    let foreign = claude_row(None, 1, "user", text.clone());
+    let copied = own(claude_row(None, 2, "assistant", tool_use("call", "Agent")));
+    let prompt = own(claude_row(None, 3, "user", text));
+    let spawn = own(claude_row(None, 4, "assistant", tool_use("own", "Agent")));
+    assert!(foreign.contains("\"lead\"") && copied.contains(id));
+    let mut store = Store::open(":memory:")?;
+    let mut data = String::new();
+    for (chunk, count) in [
+        (fork, 0),
+        (foreign, 0),
+        (copied, 0),
+        (prompt, 0),
+        (spawn, 1),
+    ] {
+        data += &chunk;
+        fs::write(&path, &data)?;
+        store.sync_file(&adapter, &path, false)?;
+        let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+        assert_eq!(summary.subagent_count, count);
+    }
+    // A prompt can also be only an image, in one read or in several.
+    let image = serde_json::json!({"type":"image"});
+    let image = own(claude_row(None, 3, "user", image));
+    let spawn = own(claude_row(None, 4, "assistant", tool_use("own", "Agent")));
+    let fork = data.lines().next().unwrap();
+    fs::write(&path, format!("{fork}\n{image}"))?;
+    store.sync_file(&adapter.0, &path, true)?;
+    fs::write(&path, format!("{fork}\n{image}{spawn}"))?;
+    store.sync_file(&adapter, &path, false)?;
+    let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+    assert_eq!(summary.subagent_count, 1);
+    store.sync_file(&adapter.0, &path, true)?;
+    let summary = store.session_for_export(&format!("claude:{id}"))?.summary;
+    assert_eq!(summary.subagent_count, 1);
+    Ok(())
+}
+
+#[test]
+fn a_failed_call_that_reports_its_agent_id_keeps_its_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let adapter = ClaudeCode(dir.path().into());
+    let mut result = tool_result("call", true);
+    result["content"] = "Interrupted. agentId: worker".into();
+    let lead = claude_row(None, 1, "user", prompt())
+        + &claude_row(None, 2, "assistant", tool_use("call", "Agent"))
+        + &claude_row(None, 4, "user", result);
+    let mut store = Store::open(":memory:")?;
+    for (name, data) in [
+        ("lead", lead),
+        (
+            "agent-worker",
+            claude_row(Some("worker"), 3, "user", prompt()),
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.jsonl"));
+        fs::write(&path, data)?;
+        store.sync_file(&adapter, &path, false)?;
+    }
+    let edges = store.get_lineage_tree("claude:lead")?.edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].child_session_id, "claude:worker");
+    let summary = store.session_for_export("claude:lead")?.summary;
+    assert_eq!(summary.subagent_count, 1);
+    Ok(())
+}

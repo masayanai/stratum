@@ -47,6 +47,9 @@ impl HarnessAdapter for ClaudeCode {
                     _ => b.is_ascii_hexdigit(),
                 })
         });
+        // A fork's log opens with a reference to its parent, then a copy of the
+        // call that created the fork, then the fork's own prompt.
+        let mut inherits = awaits_prompt(path, offset, transcript)?;
         read_log(path, offset, previous, |slot, mut row| {
             // Never retain request blobs, routing credentials, owner data or attachments.
             let Some("user" | "assistant" | "fork-context-ref" | "custom-title") =
@@ -143,7 +146,8 @@ impl HarnessAdapter for ClaudeCode {
                     == 1
             });
             for block in blocks {
-                let event = match block["type"].as_str() {
+                inherits &= assistant || !is_prompt(block);
+                let mut event = match block["type"].as_str() {
                     Some("thinking") => EventKind::Reasoning {
                         content: content(&block["thinking"]),
                         summary: None,
@@ -180,6 +184,11 @@ impl HarnessAdapter for ClaudeCode {
                         }
                     }
                 };
+                if let EventKind::ToolCall { category, .. } = &mut event {
+                    if inherits && *category == ToolCategory::Subagent {
+                        *category = ToolCategory::Other;
+                    }
+                }
                 let spawn = matches!(
                     event,
                     EventKind::ToolCall {
@@ -195,6 +204,59 @@ impl HarnessAdapter for ClaudeCode {
                 }
             }
         })
+    }
+}
+
+/// Whether a block of a user message is input rather than a tool result.
+fn is_prompt(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("thinking" | "tool_use" | "tool_result") => false,
+        Some("image" | "document") => true,
+        _ => string(block).or_else(|| string(&block["text"])).is_some(),
+    }
+}
+
+/// Whether the log before `offset` is a fork that has not reached its own prompt.
+/// The prompt is among the first records, so an append only rereads those.
+fn awaits_prompt(path: &Path, offset: u64, transcript: Option<&str>) -> Result<bool> {
+    ensure!(
+        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+        "unsafe session file"
+    );
+    let mut input = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    let mut at = 0;
+    let mut fork = false;
+    loop {
+        line.clear();
+        input.read_until(b'\n', &mut line)?;
+        let row = serde_json::from_slice::<Value>(&line).unwrap_or_default();
+        if line.last() != Some(&b'\n') {
+            return Ok(fork || row["type"] == "fork-context-ref");
+        }
+        // The reader skips malformed lines too.
+        if !fork && !row.is_null() {
+            if row["type"] != "fork-context-ref" {
+                return Ok(false);
+            }
+            fork = true;
+        }
+        if fork && at >= offset {
+            return Ok(true);
+        }
+        let body = &row["message"]["content"];
+        let blocks = body
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(body));
+        // The reader also skips messages copied from another session.
+        let foreign = transcript
+            .zip(row["sessionId"].as_str())
+            .is_some_and(|(own, id)| own != id);
+        if at < offset && row["type"] == "user" && !foreign && blocks.iter().any(is_prompt) {
+            return Ok(false);
+        }
+        at += line.len() as u64;
     }
 }
 
