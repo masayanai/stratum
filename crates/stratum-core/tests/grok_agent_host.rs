@@ -261,7 +261,8 @@ fn load(home: &Path, path: &Path) -> Result<ParsedSession> {
 fn reads_steps_in_order_with_times_results_and_usage() -> Result<()> {
     let home = tempfile::tempdir()?;
     let path = complete(home.path())?.close()?;
-    assert_eq!(Grok(home.path().into()).discover()?, [path.clone()]);
+    let found = Grok(home.path().into()).discover()?;
+    assert_eq!(found, std::slice::from_ref(&path));
     let session = load(home.path(), &path)?;
     let s = &session.summary;
     assert_eq!(s.id, format!("grok:{ID}"));
@@ -429,7 +430,7 @@ fn refuses_every_other_file_and_broken_databases() -> Result<()> {
         fs::write(file, "{\"hidden\":1}")?;
         assert!(adapter.parse(file, 0, &[]).is_err(), "{}", file.display());
     }
-    assert_eq!(adapter.discover()?, [path.clone()]);
+    assert_eq!(adapter.discover()?, std::slice::from_ref(&path));
 
     // The wrong ID, a missing record and a file that is no database.
     let db = Connection::open(&path)?;
