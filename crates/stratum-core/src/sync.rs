@@ -50,8 +50,10 @@ impl Stamp {
         let file_id = 0;
         let mut modified = meta.modified()?;
         // SQLite writers may only update the companion WAL between checkpoints.
-        if name.ends_with(".db") {
-            if let Ok(wal) = fs::symlink_metadata(path.with_extension("db-wal")) {
+        if name.ends_with(".db") || name.ends_with(".sqlite") {
+            let mut wal = path.as_os_str().to_owned();
+            wal.push("-wal");
+            if let Ok(wal) = fs::symlink_metadata(wal) {
                 modified = modified.max(wal.modified()?);
             }
         }
@@ -742,6 +744,52 @@ mod tests {
             .db
             .query_row("SELECT subagent_count FROM sessions", [], |r| r.get(0))?;
         assert_eq!(count, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_database_whose_log_changed_after_the_parse() -> Result<()> {
+        struct Database;
+
+        impl HarnessAdapter for Database {
+            fn harness(&self) -> HarnessKind {
+                HarnessKind::Grok
+            }
+            fn discover(&self) -> Result<Vec<PathBuf>> {
+                unreachable!()
+            }
+            fn parse(&self, _: &Path, _: u64, _: &[SessionSummary]) -> Result<ParseBatch> {
+                Ok(ParseBatch {
+                    sessions: vec![],
+                    next_offset: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(":memory:")?;
+        for name in ["opencode.db", "session.sqlite"] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"x")?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1))?;
+            let stamp = Stamp::read(&path)?;
+            let plan = Plan::new(&store.db, &path, stamp, &Database, false)?.unwrap();
+            let batch = plan.parse(&Database)?;
+            // The writer touches only the log. The database itself stays the same.
+            fs::write(dir.path().join(format!("{name}-wal")), b"change")?;
+            let err = plan.write(&store.db, batch).unwrap_err().to_string();
+            assert!(
+                err.contains("source changed before commit"),
+                "{name}: {err}"
+            );
+        }
+        let sources: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))?;
+        assert_eq!(sources, 0);
         Ok(())
     }
 
