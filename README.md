@@ -19,6 +19,7 @@ Stratum automatically discovers and watches local logs from seven coding-agent h
 | **mini-swe-agent** | `<data_dir>/mini-swe-agent/**/*.traj.json`, `~/.mini-swe-agent/**/*.traj.json` | v1 & v2 snapshot JSON |
 | **DeepSeek Harness** | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | Streaming Zstandard v3 JSONL |
 | **Grok Build** | `~/.grok/sessions/<project>/<session>/updates.jsonl` | Append-only JSONL |
+| **Grok Build 2** | `~/.grok/agent-host/sessions/<session>/session.sqlite` | One SQLite database per session |
 | **Hugging Face Datasets** | Drag-and-drop or manual import (plus bundled 10-trace SWE sample) | `.jsonl`, `.json`, `.jsonl.gz`, `.json.gz`, `.jsonl.zst`, `.json.zst`, `.parquet` |
 
 `<data_dir>` resolves to `$XDG_DATA_HOME` (when absolute) and `~/.local/share` on macOS and Linux, and adds `%LOCALAPPDATA%` and `%APPDATA%` on Windows. Home directory resolution uses `$HOME` on Unix and `%USERPROFILE%` (or `%HOMEDRIVE%%HOMEPATH%`) on Windows. See [docs/harnesses-and-datasets.md](docs/harnesses-and-datasets.md) for full path rules, supported dataset schemas, and secret redaction details.
@@ -58,7 +59,7 @@ Stratum runs natively on **macOS** (`.app` / `.dmg`), **Windows 10/11** (`.exe` 
 | **Windows** | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` |
 | **Linux** | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3` (fallback `~/.local/share/io.github.masayanai.stratum/stratum.sqlite3`) |
 
-Stratum upgrades the SQLite index in place up to schema `user_version = 11` on launch. Schema v5 introduced trigram search. Schema v6 adds a one-time, resumable cleanup that redacts legacy Hugging Face imports and rewrites unsafe identities to stable v2 pseudonyms before readers or CLI RPC can access them. Schemas v7 to v9 store how agents launch each other, and reread local logs once. Schema v10 rereads Claude Code logs once to correct their token counts. Schema v11 rereads Codex logs once to record failed commands and aborted turns.
+Stratum upgrades the SQLite index in place up to schema `user_version = 12` on launch. Schema v5 introduced trigram search. Schema v6 adds a one-time, resumable cleanup that redacts legacy Hugging Face imports and rewrites unsafe identities to stable v2 pseudonyms before readers or CLI RPC can access them. Schemas v7 to v9 store how agents launch each other, and reread local logs once. Schema v10 rereads Claude Code logs once to correct their token counts. Schema v11 rereads Codex logs once to record failed commands and aborted turns.
 
 The desktop secures the application directory and index before opening SQLite. On Unix, it requires a `0700` directory and regular, single-link `0600` index, lock, journal, and WAL sidecar files; on Windows, it validates the current user's LocalAppData ACL. A single-instance lock is held for the desktop lifetime. The local index stores session prompts, tool outputs, and imported datasets; treat it as sensitive local data.
 

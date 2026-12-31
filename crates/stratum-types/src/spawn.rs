@@ -50,6 +50,7 @@ impl ShellCommand {
         let cwd = arguments["workdir"]
             .as_str()
             .or(arguments["cwd"].as_str())
+            .or(arguments["working_directory"].as_str())
             .unwrap_or(".");
         let value = arguments.get("command").or_else(|| arguments.get("cmd"));
         let argv = value
@@ -246,7 +247,7 @@ impl ShellCommand {
                 cwd,
                 model: model.map(str::to_owned),
                 // CLIs accept UUIDs in any case and log them in lowercase.
-                native_id: native_id.map(|id| match is_uuid(&id) {
+                native_id: native_id.map(|id| match is_uuid(id) {
                     true => id.to_ascii_lowercase(),
                     false => id.to_owned(),
                 }),
@@ -600,7 +601,8 @@ pub enum Continues {
     Any,
 }
 
-fn is_uuid(id: &&str) -> bool {
+/// Whether this has the form of a UUID, which most harnesses use as session ID.
+pub fn is_uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -625,7 +627,7 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
                 resume
                     .and_then(|(_, rest)| codex_operand(rest))
                     .map(|(id, _)| id)
-                    .filter(is_uuid),
+                    .filter(|id| is_uuid(id)),
                 resume.is_some(),
             )
         }
@@ -635,13 +637,13 @@ fn requested_id(harness: HarnessKind, args: &[String]) -> (Option<&str>, Continu
         ),
         HarnessKind::ClaudeCode => (
             option(args, &["--session-id", "--session"])
-                .or_else(|| option(args, &["--resume", "-r"]).filter(is_uuid)),
+                .or_else(|| option(args, &["--resume", "-r"]).filter(|id| is_uuid(id))),
             has(&["--resume", "-r", "--continue", "-c"])
                 || args.iter().any(|s| s.starts_with("--resume=")),
         ),
         HarnessKind::Grok => (
             option(args, &["--session-id", "-s"])
-                .or_else(|| option(args, &["--resume", "-r"]).filter(is_uuid)),
+                .or_else(|| option(args, &["--resume", "-r"]).filter(|id| is_uuid(id))),
             has(&["--resume", "-r", "--continue", "-c", "--fork"])
                 || (args.iter()).any(|s| s.starts_with("--resume=") || s.starts_with("--fork=")),
         ),

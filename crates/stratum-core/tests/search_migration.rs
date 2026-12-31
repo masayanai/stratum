@@ -56,7 +56,7 @@ fn v4_unicode61_rebuild_preserves_bodies_keys_cursors_and_deletes() -> Result<()
         let db = Connection::open(&path)?;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            11
+            12
         );
         let version: i64 = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
         assert_eq!(*schema_version.get_or_insert(version), version);

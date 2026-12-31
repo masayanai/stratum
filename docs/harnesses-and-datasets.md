@@ -27,6 +27,7 @@ All adapters resolve user directories through `stratum_types::home_dir()` and `s
 | **mini-swe-agent** | `mini_swe_agent:` | `$XDG_DATA_HOME/mini-swe-agent/**/*.traj.json`<br>`~/.local/share/mini-swe-agent/**/*.traj.json`<br>`~/.mini-swe-agent/**/*.traj.json` | `%LOCALAPPDATA%\mini-swe-agent\**\*.traj.json`<br>`%APPDATA%\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.local\share\mini-swe-agent\**\*.traj.json`<br>`%USERPROFILE%\.mini-swe-agent\**\*.traj.json` | Snapshot JSON |
 | **DeepSeek Harness** | `dsh:` | `~/.dsh/sessions/**/session.v3.jsonl.zstd` | `%USERPROFILE%\.dsh\sessions\**\session.v3.jsonl.zstd` | Snapshot Zstd v3 JSONL |
 | **Grok Build** | `grok:` | `~/.grok/sessions/<project>/<session>/updates.jsonl` | `%USERPROFILE%\.grok\sessions\<project>\<session>\updates.jsonl` | Append-only JSONL |
+| **Grok Build 2** | `grok:` | `~/.grok/agent-host/sessions/<session>/session.sqlite` | `%USERPROFILE%\.grok\agent-host\sessions\<session>\session.sqlite` | One SQLite database per session |
 
 Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`) monitor the exact same directories.
 
@@ -67,10 +68,13 @@ Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`
    - Emits exact `SubagentSpawn` edges when a delegation call or its result contains an explicit `childSessionId` (without misclassifying foreign shell calls such as `claude -p` or `codex exec` as DSH children).
 
 7. **Grok Build (`crates/stratum-adapters/src/grok.rs`)**
-   - Opens only three kinds of files: `updates.jsonl`, `summary.json` and `subagents/<child>/meta.json`. The system prompt, prompt context, chat history and event log in the same directory are never opened, and neither is anything outside `sessions/`.
+   - Opens only three kinds of files: `updates.jsonl`, `summary.json` and `subagents/<child>/meta.json`. The system prompt, prompt context, chat history and event log in the same directory are never opened, and neither is anything outside `sessions/`, except the databases described below.
    - Keeps only user, thought and message chunks, tool calls and their final results, the end of a turn and a marker for compaction. Hook records and unknown record types are dropped, and so are `<system-reminder>` blocks in front of a prompt.
    - Takes the working directory, model, title, session kind, branch and creation time from `summary.json`, and only the parent and child session IDs from `meta.json`.
    - Skips records longer than 16 MiB, and refuses a path if any directory below `~/.grok` is a symbolic link.
+   - Grok 2 (`grok/agent_host.rs`) writes to `agent-host/` instead. Only `agent-host/sessions/<session>/session.sqlite` is opened there: no sockets, locks, settings, model caches, daemon logs, transcripts, terminal output or other files, and no shared database.
+   - Opens the database as an immutable file, without locks and without touching its `-wal` and `-shm` files. While the `-wal` file holds unmerged changes, the session is skipped and keeps its previous rows, so a running session can appear late. A session with unreadable records is reported as an error and also keeps its previous rows.
+   - Keeps prompts, answers, thoughts, tool calls and their results, the end of a turn and its token usage. The system prompt, project instructions, encrypted reasoning, file checkpoints and replay events are dropped. These databases do not name a parent session.
 
 ## Hugging Face Dataset Import and Export
 

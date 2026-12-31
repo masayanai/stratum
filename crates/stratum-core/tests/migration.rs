@@ -25,7 +25,7 @@ fn bundled_sqlite_matches_headers_and_is_at_least_3_54_0() -> Result<()> {
 #[test]
 fn unsupported_version_preserves_schema_data_and_journal_mode() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for version in [12, -1] {
+    for version in [13, -1] {
         let path = dir.path().join(format!("unsupported-{version}.db"));
         let db = Connection::open(&path)?;
         db.execute_batch(
@@ -74,7 +74,7 @@ fn failed_v5_rebuild_rolls_back_bootstrap_and_all_migrations() -> Result<()> {
     drop(db);
     let _store = Store::open(&path)?;
     let db = Connection::open(&path)?;
-    assert_eq!(user_version(&db)?, 11);
+    assert_eq!(user_version(&db)?, 12);
     db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;
     Ok(())
 }
@@ -102,7 +102,7 @@ fn v2_reader_keeps_its_wal_snapshot_during_upgrade() -> Result<()> {
     assert_eq!(cursor(&snapshot)?, (42, 73));
     snapshot.commit()?;
     // v4 invalidates the OpenCode stamp without losing the byte offset.
-    assert_eq!(user_version(&db)?, 11);
+    assert_eq!(user_version(&db)?, 12);
     assert_eq!(cursor(&db)?, (-1, 73));
     Ok(())
 }

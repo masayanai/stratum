@@ -6,7 +6,7 @@ mod ipc;
 mod paths;
 mod spawn;
 pub use paths::{home_dir, normalize_cwd, project_key};
-pub use spawn::{is_script, project_root, Continues, ShellCommand, ShellLaunch};
+pub use spawn::{is_script, is_uuid, project_root, Continues, ShellCommand, ShellLaunch};
 
 pub use analytics::*;
 pub use ingest::*;

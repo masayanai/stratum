@@ -62,6 +62,7 @@ pub fn watch_roots() -> Vec<(HarnessKind, PathBuf)> {
             (Pi, home.join(".pi/agent/sessions")),
             (DeepseekHarness, home.join(".dsh/sessions")),
             (Grok, home.join(".grok/sessions")),
+            (Grok, home.join(".grok/agent-host/sessions")),
         ]);
     }
     roots.extend(data_roots("opencode").into_iter().map(|p| (OpenCode, p)));
