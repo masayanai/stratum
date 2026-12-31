@@ -73,7 +73,7 @@ Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`
    - Takes the working directory, model, title, session kind, branch and creation time from `summary.json`, and only the parent and child session IDs from `meta.json`.
    - Skips records longer than 16 MiB, and refuses a path if any directory below `~/.grok` is a symbolic link.
    - Grok 2 (`grok/agent_host.rs`) writes to `agent-host/` instead. Only `agent-host/sessions/<session>/session.sqlite` is opened there: no sockets, locks, settings, model caches, daemon logs, transcripts, terminal output or other files, and no shared database.
-   - Opens the database as an immutable file, without locks and without touching its `-wal` and `-shm` files. While the `-wal` file holds unmerged changes, the session is skipped and keeps its previous rows, so a running session can appear late.
+   - Opens the database as an immutable file, without locks and without touching its `-wal` and `-shm` files. While the `-wal` file holds unmerged changes, the session is skipped and keeps its previous rows, so a running session can appear late. A session with unreadable records is reported as an error and also keeps its previous rows.
    - Keeps prompts, answers, thoughts, tool calls and their results, the end of a turn and its token usage. The system prompt, project instructions, encrypted reasoning, file checkpoints and replay events are dropped. These databases do not name a parent session.
 
 ## Hugging Face Dataset Import and Export
