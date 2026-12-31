@@ -128,7 +128,7 @@ impl Host {
         second: i64,
         name: &str,
         args: Value,
-        out: &str,
+        out: impl serde::Serialize,
         state: Value,
     ) -> Result<()> {
         let call = format!("call-{}", self.blobs);
@@ -449,6 +449,108 @@ fn refuses_every_other_file_and_broken_databases() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn an_unreadable_record_keeps_what_the_index_has() -> Result<()> {
+    // No valid message, one that is too large, and a turn of an unknown kind.
+    let unknown = Record::default().bytes(9, "new kind");
+    for (record, root) in [
+        (vec![7], true),
+        (vec![0; 17 << 20], true),
+        (unknown.0, false),
+    ] {
+        let home = tempfile::tempdir()?;
+        let adapter = Grok(home.path().into());
+        let mut store = Store::open(":memory:")?;
+        let host = complete(home.path())?;
+        let turn = format!(
+            "agentKv:blob:{}",
+            format!("{:02x}", host.turns[0][0]).repeat(32)
+        );
+        let path = host.close()?;
+        store.sync_file(&adapter, &path, false)?;
+        let db = Connection::open(&path)?;
+        let changed = db.execute(
+            "UPDATE cursorDiskKV SET value=?1 WHERE key=CASE WHEN ?2 THEN 'agentKv:blob:'||
+                (SELECT value ->> 'latestRootBlobIdHex' FROM ItemTable
+                 WHERE key='agentHost:sessionManifest') ELSE ?3 END",
+            params![record, root, turn],
+        )?;
+        assert_eq!(changed, 1);
+        db.close().map_err(|(_, err)| err)?;
+        assert!(store.sync_file(&adapter, &path, true).is_err());
+        let sessions = store.list_sessions(&SessionFilter::default())?.sessions;
+        assert_eq!(sessions[0].tool_call_count, 3, "root {root}");
+    }
+    // A new session has an empty list, which is no error.
+    let home = tempfile::tempdir()?;
+    let mut host = Host::new(home.path(), ID)?;
+    let root = host.blob(b"")?;
+    let root: String = root.iter().map(|b| format!("{b:02x}")).collect();
+    host.item(
+        "sessionManifest",
+        json!({"sessionId": ID, "latestRootBlobIdHex": root}),
+    )?;
+    let path = host.close()?;
+    let batch = Grok(home.path().into()).parse(&path, 0, &[])?;
+    assert!(batch.sessions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hostile_databases_cannot_hang_the_reader_or_repeat_a_record() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut host = Host::new(home.path(), ID)?;
+    host.text(1, "one")?;
+    host.tool(2, "Shell", json!({"command": "ls"}), "two", json!({}))?;
+    host.steps = host.steps.repeat(500);
+    host.turn(0, "go", Some(2))?;
+    host.turns = host.turns.repeat(500);
+    host.save(ID, "/work")?;
+    let path = host.close()?;
+    // The prompt, the text, the call and its result.
+    assert_eq!(load(home.path(), &path)?.events.len(), 4);
+
+    let db = Connection::open(&path)?;
+    db.execute_batch(
+        "ALTER TABLE ItemTable RENAME TO Items;
+         CREATE VIEW ItemTable AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+            SELECT 'other' AS key, i AS value FROM n;",
+    )?;
+    db.close().map_err(|(_, err)| err)?;
+    let error = Grok(home.path().into()).parse(&path, 0, &[]).err().unwrap();
+    assert!(error.to_string().contains("not a Grok session database"));
+    Ok(())
+}
+
+#[test]
+fn structured_results_keep_only_masked_text_blocks() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut host = Host::new(home.path(), ID)?;
+    let encoded = Value::from(json!({"password": "hidden"}).to_string()).to_string();
+    for out in [
+        json!({"hookOutput": {"text": "hidden"}}),
+        json!([
+            {"type": "text", "text": "status"},
+            {"type": "text", "text": encoded},
+            {"type": "hook", "text": "hidden"},
+            {"hookOutput": {"text": "hidden"}},
+        ]),
+    ] {
+        host.tool(1, "Shell", json!({"command": "ls"}), out, json!({}))?;
+    }
+    host.turn(0, "go", Some(2))?;
+    host.save(ID, "/work")?;
+    let path = host.close()?;
+    let session = load(home.path(), &path)?;
+    let text = serde_json::to_string(&(&session.events, &session.payloads))?;
+    assert!(
+        text.contains("status") && text.contains("REDACTED"),
+        "{text}"
+    );
+    assert!(!text.contains("hidden"), "{text}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_symbolic_links() -> Result<()> {
@@ -537,7 +639,8 @@ fn claude(home: &Path, name: &str, calls: &[(i64, &str, String)]) -> Result<Path
             ),
             (
                 "user",
-                json!({"type": "tool_result", "tool_use_id": id, "content": output}),
+                json!({"type": "tool_result", "tool_use_id": id, "content": output,
+                "is_error": output.starts_with("Exit code")}),
             ),
         ] {
             log += &json!({"type": role, "sessionId": name, "cwd": "/work/lead",
@@ -587,6 +690,19 @@ fn links_a_background_launch_once_a_later_call_prints_the_id() -> Result<()> {
         // No label, or a list of sessions, says nothing about the launch.
         (vec![direct.clone(), print(ID)], None),
         (vec![script.clone(), wrapped.clone(), print(&list)], None),
+        // A failed launch may have started nothing.
+        (
+            vec![(-3, direct.1, "Exit code 1".into()), print(&shown)],
+            None,
+        ),
+        (
+            vec![
+                script.clone(),
+                (-3, wrapped.1, "Exit code 1".into()),
+                print(&shown),
+            ],
+            None,
+        ),
         // The ID alone is no evidence without a launch at that time.
         (
             vec![
@@ -655,19 +771,25 @@ fn two_sessions_that_launched_and_printed_the_same_id_link_nothing() -> Result<(
     let script = "cat > run.sh <<'EOF'\ngrok -p go\nEOF";
     let run = child(home.path())?;
     let adapter = ClaudeCode(home.path().into());
-    for launch in ["bash run.sh", "grok -p go"] {
-        let calls = [
-            (-90, script, String::new()),
-            (-3, launch, "started".into()),
-            (300, "cat out.log", shown.clone()),
-        ];
+    let (wrapped, direct) = ("bash run.sh", "grok -p go");
+    for launches in [
+        [wrapped, wrapped],
+        [direct, direct],
+        [direct, wrapped],
+        [wrapped, direct],
+    ] {
         let mut store = Store::open(":memory:")?;
         store.sync_file(&Grok(home.path().into()), &run, false)?;
-        for (name, links) in [("one", 1), ("two", 0)] {
+        for (name, launch, links) in [("one", launches[0], 1), ("two", launches[1], 0)] {
+            let calls = [
+                (-90, script, String::new()),
+                (-3, launch, "started".into()),
+                (300, "cat out.log", shown.clone()),
+            ];
             let path = claude(home.path(), name, &calls)?;
             store.sync_file(&adapter, &path, false)?;
             let edges = store.get_lineage_tree(&format!("grok:{ID}"))?.edges;
-            assert_eq!(edges.len(), links, "{launch} {name}");
+            assert_eq!(edges.len(), links, "{launches:?} {name}");
         }
     }
     Ok(())

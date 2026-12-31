@@ -195,6 +195,19 @@ pub(crate) const LATE_MS: i64 = 30_000;
 /// The printed ID is certain, but which of the session's calls started it is not.
 pub(crate) const PRINTED_LATER: f32 = 0.95;
 
+/// Whether the result of this call is an error. It may have started nothing, so an
+/// ID that the session prints later can belong to someone else's child.
+pub(crate) fn failed(tx: &Connection, parent: &str, index: u32) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT 1 FROM events c JOIN events r ON r.session_id=c.session_id
+                AND r.event_index>c.event_index AND r.preview ->> 'kind'='tool_result'
+                AND r.preview ->> 'call_id'=c.preview ->> 'call_id'
+             WHERE c.session_id=?1 AND c.event_index=?2 AND r.preview ->> 'is_error'",
+        )?
+        .exists(params![parent, index])?)
+}
+
 struct Invocation {
     parent: String,
     index: u32,
@@ -326,7 +339,8 @@ impl Invocation {
         };
         // A later call printed the ID of a session that started during this one.
         // Of several launches, the last one before the child started counts. With
-        // a second session that launched and printed the same, neither does.
+        // a second session that launched and printed the same, neither does. What a
+        // script starts may not be known yet, so any script in that session counts.
         let later = tx
             .prepare_cached(
                 "SELECT min(s.id),count(*) FROM printed p
@@ -344,8 +358,8 @@ impl Invocation {
                  AND NOT EXISTS (SELECT 1 FROM printed q
                      JOIN invocations other ON other.parent_id=q.session_id
                      WHERE q.native_id=p.native_id AND q.session_id<>?1
-                     AND other.event_index<q.event_index AND other.target=?3
-                     AND other.native=0 AND other.wrapped=0
+                     AND other.event_index<q.event_index AND other.native=0
+                     AND (other.wrapped=1 OR other.target=?3)
                      AND other.start_ms<=s.started_at_ms+?6
                      AND other.end_ms>=s.started_at_ms-?7)",
             )?
@@ -361,14 +375,17 @@ impl Invocation {
                 ],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u32>(1)?)),
             )?;
-        if let (Some(child), 1, false) = (later.0, later.1, self.continues) {
-            edge.child_session_id = child;
-            edge.confidence = PRINTED_LATER;
-            edge.evidence_reason = format!(
-                "Started during this {} command, and a later call printed its session ID",
-                self.target
-            );
-            return Ok(Some(edge));
+        let child = later.0.filter(|_| later.1 == 1 && !self.continues);
+        if let Some(child) = child {
+            if !failed(tx, &self.parent, self.index)? {
+                edge.child_session_id = child;
+                edge.confidence = PRINTED_LATER;
+                edge.evidence_reason = format!(
+                    "Started during this {} command, and a later call printed its session ID",
+                    self.target
+                );
+                return Ok(Some(edge));
+            }
         }
         let Some(cwd) = self.cwd.as_deref() else {
             return Ok(None);

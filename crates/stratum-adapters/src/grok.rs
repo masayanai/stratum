@@ -404,7 +404,7 @@ fn joined(parts: &[&str]) -> String {
     for part in parts.iter().filter(|part| !part.is_empty()) {
         // JSON is masked on its own, so a private key has to be followed across it.
         let part = redact::rest_of_key(part, &mut key).map_or(Cow::Borrowed(*part), Cow::Owned);
-        let json = part.trim_start().starts_with(['{', '['])
+        let json = part.trim_start().starts_with(['{', '[', '"'])
             // The masking replaces JSON that would take too much memory.
             && (!hf_dataset::fits_json_budget(part.as_bytes())
                 || serde_json::from_str::<Value>(&part).is_ok());

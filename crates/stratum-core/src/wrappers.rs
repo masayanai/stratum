@@ -2,7 +2,7 @@
 //!
 //! The child often runs in a worktree that the call never names, so these links
 //! rest on time, a shared project directory and a single possible parent session.
-use crate::lineage::{EARLY_MS, LATE_MS, PRINTED_LATER};
+use crate::lineage::{failed, EARLY_MS, LATE_MS, PRINTED_LATER};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
@@ -226,7 +226,9 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             .filter(|_| shared)
             .or_else(|| cwd.clone().filter(|_| cwd == here))
             .filter(|_| !resumes);
-        let later = !resumes && printed.exists(params![parent, child.native_id, index])?;
+        let later = !resumes
+            && printed.exists(params![parent, child.native_id, index])?
+            && !failed(tx, &parent, index)?;
         calls.push(Call {
             later,
             row: row.get(0)?,
@@ -255,6 +257,26 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
         _ => call.project.is_some(),
     });
     if calls.iter().any(|call| call.parent != calls[0].parent) {
+        return Ok(None);
+    }
+    // Another session that launched directly and printed the same ID is as likely.
+    if later
+        && tx
+            .prepare_cached(
+                "SELECT 1 FROM printed q JOIN invocations i ON i.parent_id=q.session_id
+                 WHERE q.native_id=?1 AND q.session_id<>?2 AND i.event_index<q.event_index
+                 AND i.target=?3 AND i.native=0 AND i.wrapped=0
+                 AND i.start_ms<=?4+?5 AND i.end_ms>=?4-?6",
+            )?
+            .exists(params![
+                child.native_id,
+                calls[0].parent,
+                child.harness,
+                child.started,
+                EARLY_MS,
+                LATE_MS
+            ])?
+    {
         return Ok(None);
     }
     // Newest first, so this is the nearest call before the child started.
@@ -342,7 +364,8 @@ pub(crate) fn resolve(tx: &Transaction<'_>, touched: &[String]) -> Result<()> {
             WHERE s.parent_id IS NULL AND s.source_kind='local'
          UNION SELECT i.rowid FROM json_each(?1) j CROSS JOIN printed p ON p.session_id=j.value
             CROSS JOIN sessions s ON s.summary ->> 'native_id'=p.native_id
-            CROSS JOIN invocations i ON i.parent_id=p.session_id AND i.wrapped=1
+            CROSS JOIN printed q ON q.native_id=p.native_id
+            CROSS JOIN invocations i ON i.parent_id=q.session_id AND i.wrapped=1
                 AND i.start_ms<=s.started_at_ms+5000 AND i.end_ms>=s.started_at_ms-30000
             WHERE s.parent_id IS NULL AND s.source_kind='local'",
         &serde_json::to_string(touched)?,

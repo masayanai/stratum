@@ -7,7 +7,10 @@
 //! encrypted reasoning, file checkpoints and replay events are never kept.
 use super::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 pub(super) const DATABASE: &str = "session.sqlite";
 
@@ -128,21 +131,21 @@ pub(super) fn read(path: &Path, id: &str) -> Result<ParseBatch> {
         settled(path),
         "Grok is still writing this session, retry on next sync"
     );
-    let store = Blobs(open(path)?);
+    let store = Blobs::new(open(path)?)?;
     let [root, owner, created] = store.item(
         "agentHost:sessionManifest",
         ["latestRootBlobIdHex", "sessionId", "createdAtMs"],
     )?;
     ensure!(owner == id, "the Grok session has another ID");
     let root = root.as_str().context("the Grok session has no content")?;
-    let root = store.record(root)?.context("incomplete Grok session")?;
+    let root = store.list(root)?;
 
     let mut session = util::new_session(HarnessKind::Grok, id, path);
-    let calls = store.calls(&root)?;
-    for turn in root.refs(field::root::TURNS) {
-        let turn = store.record(&turn)?.context("incomplete Grok session")?;
+    let mut calls = store.calls(&root)?;
+    for turn in store.unread(root.refs(field::root::TURNS)) {
+        let turn = store.list(&turn)?;
         if let Some(turn) = turn.message(field::TURN) {
-            read_turn(&mut session, &store, &turn, &calls)?;
+            read_turn(&mut session, &store, &turn, &mut calls)?;
         }
     }
     ensure!(
@@ -150,6 +153,11 @@ pub(super) fn read(path: &Path, id: &str) -> Result<ParseBatch> {
         "Grok is still writing this session, retry on next sync"
     );
     if session.events.is_empty() {
+        // An empty result would remove what the index already has.
+        ensure!(
+            root.refs(field::root::TURNS).next().is_none(),
+            "nothing in the Grok session could be read"
+        );
         return Ok(ParseBatch {
             sessions: vec![],
             next_offset: 0,
@@ -179,10 +187,10 @@ fn read_turn(
     session: &mut ParsedSession,
     store: &Blobs,
     turn: &Record,
-    calls: &HashMap<String, Call>,
+    calls: &mut HashMap<String, Call>,
 ) -> Result<()> {
-    if let Some(prompt) = turn.refs(field::turn::PROMPT).next() {
-        let prompt = store.record(&prompt)?.context("incomplete Grok session")?;
+    for prompt in store.unread(turn.refs(field::turn::PROMPT).take(1)) {
+        let prompt = store.record(&prompt)?;
         let content = prompt.text(field::prompt::TEXT).unwrap_or_default();
         let content = without_reminders(&content).to_owned();
         if !content.trim().is_empty() {
@@ -191,8 +199,8 @@ fn read_turn(
         }
     }
     session.summary.status = SessionStatus::Running;
-    for step in turn.refs(field::turn::STEPS) {
-        let step = store.record(&step)?.context("incomplete Grok session")?;
+    for step in store.unread(turn.refs(field::turn::STEPS)) {
+        let step = store.record(&step)?;
         if let Some(text) = step.message(field::step::TEXT) {
             let content = text.text(field::text::CONTENT).unwrap_or_default();
             if !content.trim().is_empty() {
@@ -213,10 +221,11 @@ fn read_turn(
             }
         } else if let Some(tool) = step.message(field::step::TOOL) {
             let id = tool.text(field::tool::CALL_ID).unwrap_or_default();
-            let Some(call) = calls.get(&id) else {
+            // Each call has one step, so its output is stored once.
+            let Some(call) = calls.remove(&id) else {
                 continue;
             };
-            push(session, tool.time(field::tool::START), started(&id, call));
+            push(session, tool.time(field::tool::START), started(&id, &call));
             if let Some(result) = &call.result {
                 let event = util::tool_result(
                     id,
@@ -308,13 +317,40 @@ fn directory(uri: &str) -> Option<String> {
     Some(drive.unwrap_or(&path).to_owned()).filter(|path| !path.is_empty())
 }
 
-struct Blobs(Connection);
+struct Blobs {
+    db: Connection,
+    read: RefCell<HashSet<String>>,
+}
 
 impl Blobs {
+    fn new(db: Connection) -> Result<Self> {
+        // A view could compute rows without end.
+        let tables: u32 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'
+             AND name IN ('ItemTable','cursorDiskKV') AND sql LIKE 'CREATE TABLE%'",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(tables == 2, "not a Grok session database");
+        Ok(Self {
+            db,
+            read: RefCell::default(),
+        })
+    }
+
+    /// Leaves out the records that were read before. Every turn and step has its own,
+    /// so repeated references could only make a small file fill the memory.
+    fn unread<'a>(
+        &'a self,
+        ids: impl Iterator<Item = String> + 'a,
+    ) -> impl Iterator<Item = String> + 'a {
+        ids.filter(|id| self.read.borrow_mut().insert(id.clone()))
+    }
+
     /// The named top-level fields of one JSON setting.
     fn item<const N: usize>(&self, key: &str, names: [&str; N]) -> Result<[Value; N]> {
         let found = self
-            .0
+            .db
             .query_row(
                 "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key=?1 AND length(value)<=?2",
                 rusqlite::params![key, MAX_DETAILS as i64],
@@ -327,31 +363,41 @@ impl Blobs {
         Ok(names.map(|name| found.get_mut(name).map(Value::take).unwrap_or_default()))
     }
 
-    /// `None` when the record is missing. One that is too large counts as empty.
+    /// `None` when the record is too large.
     fn blob(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        let found = self
-            .0
+        self.db
             .prepare_cached(
-                "SELECT CASE WHEN length(value)<=?2 THEN CAST(value AS BLOB) ELSE x'' END
+                "SELECT CASE WHEN length(value)<=?2 THEN CAST(value AS BLOB) END
                  FROM cursorDiskKV WHERE key='agentKv:blob:'||?1",
             )?
-            .query_row(rusqlite::params![id, MAX_RECORD as i64], |row| {
-                row.get::<_, Option<Vec<u8>>>(0)
-            })
-            .optional()?;
-        Ok(found.map(Option::unwrap_or_default))
+            .query_row(rusqlite::params![id, MAX_RECORD as i64], |row| row.get(0))
+            .optional()?
+            .context("incomplete Grok session")
     }
 
-    fn record(&self, id: &str) -> Result<Option<Record>> {
-        Ok(self.blob(id)?.map(|bytes| Record::new(&bytes)))
+    /// One record. The session is still useful without one that is too large.
+    fn record(&self, id: &str) -> Result<Record> {
+        let bytes = self.blob(id)?.unwrap_or_default();
+        let parts = parts(&bytes).context("unreadable record in the Grok session")?;
+        Ok(Record(parts))
+    }
+
+    /// A record that names others. Without it, a part of the session would vanish.
+    /// It is empty in a new session.
+    fn list(&self, id: &str) -> Result<Record> {
+        let bytes = self
+            .blob(id)?
+            .context("a list in the Grok session is too large")?;
+        let parts = parts(&bytes).context("unreadable record in the Grok session")?;
+        Ok(Record(parts))
     }
 
     /// The tool calls of all messages, including those before a compaction. No
     /// other content is kept: the messages also hold the system prompt.
     fn calls(&self, root: &Record) -> Result<HashMap<String, Call>> {
         let mut lists = vec![];
-        for archive in root.refs(field::root::ARCHIVES) {
-            let archive = self.record(&archive)?.context("incomplete Grok session")?;
+        for archive in self.unread(root.refs(field::root::ARCHIVES)) {
+            let archive = self.list(&archive)?;
             lists.extend(archive.refs(field::ARCHIVED_MESSAGES));
         }
         lists.extend(root.refs(field::root::MESSAGES));
@@ -362,7 +408,7 @@ impl Blobs {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let bytes = self.blob(&id)?.context("incomplete Grok session")?;
+            let bytes = self.blob(&id)?.unwrap_or_default();
             if !hf_dataset::fits_json_budget(&bytes) {
                 continue;
             }
@@ -410,7 +456,12 @@ impl Blobs {
 fn output(block: &mut Value, state: &Value) -> Output {
     let output = match block["result"].take() {
         Value::String(text) => text,
-        other => joined(&shown(&other)),
+        // Only text blocks. Other fields could hold what must not be kept.
+        Value::Array(blocks) => {
+            let texts = blocks.iter().filter(|block| block["type"] == "text");
+            joined(&texts.filter_map(|b| b["text"].as_str()).collect::<Vec<_>>())
+        }
+        _ => String::new(),
     };
     // Grok keeps the details of a result under one of two names.
     let exit_code = ["output", "outputDigest"]
