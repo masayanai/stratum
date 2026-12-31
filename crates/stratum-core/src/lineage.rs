@@ -196,7 +196,8 @@ pub(crate) const LATE_MS: i64 = 30_000;
 pub(crate) const PRINTED_LATER: f32 = 0.95;
 
 /// Whether the result of this call is an error. It may have started nothing, so an
-/// ID that the session prints later can belong to someone else's child.
+/// ID that the session prints later can belong to someone else's child. It is also
+/// no launch in the background: what it started, it started before it returned.
 pub(crate) fn failed(tx: &Connection, parent: &str, index: u32) -> Result<bool> {
     Ok(tx
         .prepare_cached(
@@ -403,10 +404,20 @@ impl Invocation {
         ])?;
         let mut ambiguous = false;
         let mut best = 0.;
+        let mut error = None;
         while let Some(row) = rows.next()? {
             let dir: Option<String> = row.get(2)?;
             if dir.and_then(|d| normalize_cwd(None, &d)).as_deref() != Some(cwd) {
                 continue;
+            }
+            if !(start..=end).contains(&row.get(1)?) {
+                let error = match error {
+                    Some(error) => error,
+                    None => *error.insert(failed(tx, &self.parent, self.index)?),
+                };
+                if error {
+                    continue;
+                }
             }
             let model: Option<String> = row.get(3)?;
             let matched = match (&self.model, model) {

@@ -142,9 +142,9 @@ pub(super) fn read(path: &Path, id: &str) -> Result<ParseBatch> {
 
     let mut session = util::new_session(HarnessKind::Grok, id, path);
     let mut calls = store.calls(&root)?;
-    for turn in store.unread(root.refs(field::root::TURNS)) {
+    for turn in store.unread(root.refs(field::root::TURNS)?) {
         let turn = store.list(&turn)?;
-        if let Some(turn) = turn.message(field::TURN) {
+        if let Some(turn) = turn.message(field::TURN)? {
             read_turn(&mut session, &store, &turn, &mut calls)?;
         }
     }
@@ -155,7 +155,7 @@ pub(super) fn read(path: &Path, id: &str) -> Result<ParseBatch> {
     if session.events.is_empty() {
         // An empty result would remove what the index already has.
         ensure!(
-            root.refs(field::root::TURNS).next().is_none(),
+            root.refs(field::root::TURNS)?.is_empty(),
             "nothing in the Grok session could be read"
         );
         return Ok(ParseBatch {
@@ -167,7 +167,7 @@ pub(super) fn read(path: &Path, id: &str) -> Result<ParseBatch> {
     touch(s, timestamp(&created));
     s.provider = Some("xai".into());
     s.cwd = root
-        .text(field::root::DIRECTORY)
+        .text(field::root::DIRECTORY)?
         .and_then(|uri| directory(&uri));
     let [model] = store.item("agentHost:turnModel", ["modelId"])?;
     s.model = util::string(Some(&model));
@@ -189,9 +189,9 @@ fn read_turn(
     turn: &Record,
     calls: &mut HashMap<String, Call>,
 ) -> Result<()> {
-    for prompt in store.unread(turn.refs(field::turn::PROMPT).take(1)) {
+    for prompt in store.unread(turn.refs(field::turn::PROMPT)?.into_iter().take(1)) {
         let prompt = store.record(&prompt)?;
-        let content = prompt.text(field::prompt::TEXT).unwrap_or_default();
+        let content = prompt.text(field::prompt::TEXT)?.unwrap_or_default();
         let content = without_reminders(&content).to_owned();
         if !content.trim().is_empty() {
             let time = prompt.time(field::prompt::TIME);
@@ -199,16 +199,16 @@ fn read_turn(
         }
     }
     session.summary.status = SessionStatus::Running;
-    for step in store.unread(turn.refs(field::turn::STEPS)) {
+    for step in store.unread(turn.refs(field::turn::STEPS)?) {
         let step = store.record(&step)?;
-        if let Some(text) = step.message(field::step::TEXT) {
-            let content = text.text(field::text::CONTENT).unwrap_or_default();
+        if let Some(text) = step.message(field::step::TEXT)? {
+            let content = text.text(field::text::CONTENT)?.unwrap_or_default();
             if !content.trim().is_empty() {
                 let time = text.time(field::text::START);
                 push(session, time, EventKind::AssistantOutput { content });
             }
-        } else if let Some(thought) = step.message(field::step::REASONING) {
-            let content = thought.text(field::reasoning::CONTENT).unwrap_or_default();
+        } else if let Some(thought) = step.message(field::step::REASONING)? {
+            let content = thought.text(field::reasoning::CONTENT)?.unwrap_or_default();
             if !content.trim().is_empty() {
                 let time = thought.time(field::reasoning::START);
                 let event = EventKind::Reasoning {
@@ -219,8 +219,8 @@ fn read_turn(
                 };
                 push(session, time, event);
             }
-        } else if let Some(tool) = step.message(field::step::TOOL) {
-            let id = tool.text(field::tool::CALL_ID).unwrap_or_default();
+        } else if let Some(tool) = step.message(field::step::TOOL)? {
+            let id = tool.text(field::tool::CALL_ID)?.unwrap_or_default();
             // Each call has one step, so its output is stored once.
             let Some(call) = calls.remove(&id) else {
                 continue;
@@ -241,7 +241,7 @@ fn read_turn(
         // Anything else, such as a new kind of step for hooks, ends here.
     }
     let s = &mut session.summary;
-    if let Some(end) = turn.message(field::turn::END) {
+    if let Some(end) = turn.message(field::turn::END)? {
         touch(s, end.time(field::end::TIME));
         // Only this value was seen with a final answer. The others are not known.
         s.status = match end.number(field::end::STATE) {
@@ -249,8 +249,11 @@ fn read_turn(
             _ => SessionStatus::Unknown,
         };
     }
-    let details = turn.message(field::turn::DETAILS);
-    if let Some(usage) = details.and_then(|details| details.message(field::USAGE)) {
+    let usage = match turn.message(field::turn::DETAILS)? {
+        Some(details) => details.message(field::USAGE)?,
+        None => None,
+    };
+    if let Some(usage) = usage {
         // Usage covers one turn. Input includes cached tokens.
         let u = &mut s.token_usage;
         for (total, number) in [
@@ -342,9 +345,10 @@ impl Blobs {
     /// so repeated references could only make a small file fill the memory.
     fn unread<'a>(
         &'a self,
-        ids: impl Iterator<Item = String> + 'a,
+        ids: impl IntoIterator<Item = String> + 'a,
     ) -> impl Iterator<Item = String> + 'a {
-        ids.filter(|id| self.read.borrow_mut().insert(id.clone()))
+        ids.into_iter()
+            .filter(|id| self.read.borrow_mut().insert(id.clone()))
     }
 
     /// The named top-level fields of one JSON setting.
@@ -352,7 +356,7 @@ impl Blobs {
         let found = self
             .db
             .query_row(
-                "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key=?1 AND length(value)<=?2",
+                "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key=?1 AND octet_length(value)<=?2",
                 rusqlite::params![key, MAX_DETAILS as i64],
                 |row| row.get::<_, Vec<u8>>(0),
             )
@@ -363,11 +367,11 @@ impl Blobs {
         Ok(names.map(|name| found.get_mut(name).map(Value::take).unwrap_or_default()))
     }
 
-    /// `None` when the record is too large.
+    /// `None` when the record is too large. `length` would stop at a NUL in a text.
     fn blob(&self, id: &str) -> Result<Option<Vec<u8>>> {
         self.db
             .prepare_cached(
-                "SELECT CASE WHEN length(value)<=?2 THEN CAST(value AS BLOB) END
+                "SELECT CASE WHEN octet_length(value)<=?2 THEN CAST(value AS BLOB) END
                  FROM cursorDiskKV WHERE key='agentKv:blob:'||?1",
             )?
             .query_row(rusqlite::params![id, MAX_RECORD as i64], |row| row.get(0))
@@ -377,9 +381,7 @@ impl Blobs {
 
     /// One record. The session is still useful without one that is too large.
     fn record(&self, id: &str) -> Result<Record> {
-        let bytes = self.blob(id)?.unwrap_or_default();
-        let parts = parts(&bytes).context("unreadable record in the Grok session")?;
-        Ok(Record(parts))
+        Record::new(&self.blob(id)?.unwrap_or_default())
     }
 
     /// A record that names others. Without it, a part of the session would vanish.
@@ -388,19 +390,18 @@ impl Blobs {
         let bytes = self
             .blob(id)?
             .context("a list in the Grok session is too large")?;
-        let parts = parts(&bytes).context("unreadable record in the Grok session")?;
-        Ok(Record(parts))
+        Record::new(&bytes)
     }
 
     /// The tool calls of all messages, including those before a compaction. No
     /// other content is kept: the messages also hold the system prompt.
     fn calls(&self, root: &Record) -> Result<HashMap<String, Call>> {
         let mut lists = vec![];
-        for archive in self.unread(root.refs(field::root::ARCHIVES)) {
+        for archive in self.unread(root.refs(field::root::ARCHIVES)?) {
             let archive = self.list(&archive)?;
-            lists.extend(archive.refs(field::ARCHIVED_MESSAGES));
+            lists.extend(archive.refs(field::ARCHIVED_MESSAGES)?);
         }
-        lists.extend(root.refs(field::root::MESSAGES));
+        lists.extend(root.refs(field::root::MESSAGES)?);
         let mut seen = HashSet::new();
         let mut calls = HashMap::new();
         let mut results = Vec::new();
@@ -408,14 +409,15 @@ impl Blobs {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let bytes = self.blob(&id)?.unwrap_or_default();
+            let Some(bytes) = self.blob(&id)? else {
+                continue;
+            };
             if !hf_dataset::fits_json_budget(&bytes) {
                 continue;
             }
-            // A broken message must not hide the rest of the session.
-            let Ok(mut message) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
+            // Without it, a call that the index already has could vanish.
+            let message = serde_json::from_slice::<Value>(&bytes).ok();
+            let mut message = message.context(UNREADABLE)?;
             let kind = match message["role"].as_str() {
                 Some("assistant") => "tool-call",
                 Some("tool") => "tool-result",
@@ -458,8 +460,14 @@ fn output(block: &mut Value, state: &Value) -> Output {
         Value::String(text) => text,
         // Only text blocks. Other fields could hold what must not be kept.
         Value::Array(blocks) => {
-            let texts = blocks.iter().filter(|block| block["type"] == "text");
-            joined(&texts.filter_map(|b| b["text"].as_str()).collect::<Vec<_>>())
+            let mut parts = vec![];
+            for block in &blocks {
+                match block["text"].as_str().filter(|_| block["type"] == "text") {
+                    Some(text) => parts.push((true, text)),
+                    None => dropped(block, &mut parts),
+                }
+            }
+            joined_shown(parts.into_iter())
         }
         _ => String::new(),
     };
@@ -474,40 +482,61 @@ fn output(block: &mut Value, state: &Value) -> Output {
     }
 }
 
-/// One decoded level of a protobuf message. Bytes that do not form one are empty.
+/// Every text in a block that is not shown, only to follow private keys.
+fn dropped<'a>(value: &'a Value, parts: &mut Vec<(bool, &'a str)>) {
+    match value {
+        Value::String(text) => parts.push((false, text)),
+        Value::Array(items) => items.iter().for_each(|item| dropped(item, parts)),
+        Value::Object(fields) => fields.values().for_each(|item| dropped(item, parts)),
+        _ => {}
+    }
+}
+
+const UNREADABLE: &str = "unreadable record in the Grok session";
+
+/// One decoded level of a protobuf message. A known field with an unexpected value
+/// is an error: without it, the index would lose what an earlier read had found.
 struct Record(Vec<(u64, Part)>);
 
 enum Part {
     Number(u64),
     Bytes(Vec<u8>),
+    /// A fixed-size number. No known field uses one.
+    Other,
 }
 
 impl Record {
-    fn new(bytes: &[u8]) -> Self {
-        Self(parts(bytes).unwrap_or_default())
+    fn new(bytes: &[u8]) -> Result<Self> {
+        parts(bytes).map(Self).context(UNREADABLE)
     }
 
-    fn bytes(&self, field: u64) -> impl Iterator<Item = &[u8]> {
-        self.0.iter().filter_map(move |(number, part)| match part {
-            Part::Bytes(bytes) if *number == field => Some(bytes.as_slice()),
-            _ => None,
+    fn bytes(&self, field: u64) -> impl Iterator<Item = Result<&[u8]>> {
+        let parts = self.0.iter().filter(move |(number, _)| *number == field);
+        parts.map(|(_, part)| match part {
+            Part::Bytes(bytes) => Ok(bytes.as_slice()),
+            _ => anyhow::bail!(UNREADABLE),
         })
     }
 
     /// The hexadecimal IDs of other records.
-    fn refs(&self, field: u64) -> impl Iterator<Item = String> + '_ {
+    fn refs(&self, field: u64) -> Result<Vec<String>> {
         self.bytes(field)
-            .filter(|bytes| bytes.len() == 32)
-            .map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+            .map(|bytes| {
+                let bytes = bytes?;
+                ensure!(bytes.len() == 32, UNREADABLE);
+                Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+            })
+            .collect()
     }
 
-    fn message(&self, field: u64) -> Option<Record> {
-        self.bytes(field).next().map(Record::new)
+    fn message(&self, field: u64) -> Result<Option<Record>> {
+        let bytes = self.bytes(field).next().transpose()?;
+        bytes.map(Record::new).transpose()
     }
 
-    fn text(&self, field: u64) -> Option<String> {
-        let bytes = self.bytes(field).next()?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
+    fn text(&self, field: u64) -> Result<Option<String>> {
+        let bytes = self.bytes(field).next().transpose()?;
+        Ok(bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
     }
 
     fn number(&self, field: u64) -> Option<u64> {
@@ -533,14 +562,13 @@ fn parts(mut rest: &[u8]) -> Option<Vec<(u64, Part)>> {
                 let length = varint(&mut rest)?.try_into().ok()?;
                 Part::Bytes(take(&mut rest, length)?.to_vec())
             }
-            // Fixed-size numbers are not used here.
             1 => {
                 take(&mut rest, 8)?;
-                continue;
+                Part::Other
             }
             5 => {
                 take(&mut rest, 4)?;
-                continue;
+                Part::Other
             }
             _ => return None,
         };

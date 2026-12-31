@@ -481,6 +481,57 @@ fn an_unreadable_record_keeps_what_the_index_has() -> Result<()> {
         let sessions = store.list_sessions(&SessionFilter::default())?.sessions;
         assert_eq!(sessions[0].tool_call_count, 3, "root {root}");
     }
+    // Damage inside a record that is still a valid message. The other turn is fine.
+    let short = [1u8; 31];
+    let damaged: [(&str, Record); 7] = [
+        ("turn", Record::default().bytes(1, [7])),
+        ("turn", Record::default().number(1, 7)),
+        (
+            "turn",
+            Record::default().bytes(1, Record::default().bytes(2, short).0),
+        ),
+        ("step", Record::default().bytes(1, [7])),
+        ("step", Record::default().bytes(2, [7])),
+        ("root", Record::default().bytes(8, short)),
+        ("message", Record(b"{".to_vec())),
+    ];
+    for (i, (name, record)) in damaged.into_iter().enumerate() {
+        let home = tempfile::tempdir()?;
+        let adapter = Grok(home.path().into());
+        let mut store = Store::open(":memory:")?;
+        let mut host = complete(home.path())?;
+        let step = host.blobs + 1;
+        host.text(61, "More")?;
+        host.turn(60, "Go on", Some(2))?;
+        host.save(ID, "/work/my%20app")?;
+        let id = match name {
+            "turn" => host.turns[1][0],
+            "step" => step,
+            "root" => host.blobs,
+            _ => host.live[0][0],
+        };
+        let path = host.close()?;
+        store.sync_file(&adapter, &path, false)?;
+        let events = |store: &Store| -> Result<u32> {
+            Ok(store.list_sessions(&SessionFilter::default())?.sessions[0].step_count)
+        };
+        let before = events(&store)?;
+        let db = Connection::open(&path)?;
+        let changed = db.execute(
+            "UPDATE cursorDiskKV SET value=?1 WHERE key=?2",
+            params![
+                record.0,
+                format!("agentKv:blob:{}", format!("{id:02x}").repeat(32))
+            ],
+        )?;
+        assert_eq!(changed, 1);
+        db.close().map_err(|(_, err)| err)?;
+        assert!(
+            store.sync_file(&adapter, &path, true).is_err(),
+            "{name} {i}"
+        );
+        assert_eq!(events(&store)?, before, "{name} {i}");
+    }
     // A new session has an empty list, which is no error.
     let home = tempfile::tempdir()?;
     let mut host = Host::new(home.path(), ID)?;
@@ -509,6 +560,19 @@ fn hostile_databases_cannot_hang_the_reader_or_repeat_a_record() -> Result<()> {
     let path = host.close()?;
     // The prompt, the text, the call and its result.
     assert_eq!(load(home.path(), &path)?.events.len(), 4);
+
+    // SQLite counts the characters of a text only up to the first NUL.
+    let db = Connection::open(&path)?;
+    let changed = db.execute(
+        "UPDATE cursorDiskKV SET value=CAST(?1 AS TEXT) WHERE key='agentKv:blob:'||
+            (SELECT value ->> 'latestRootBlobIdHex' FROM ItemTable
+             WHERE key='agentHost:sessionManifest')",
+        params![vec![0u8; 17 << 20]],
+    )?;
+    assert_eq!(changed, 1);
+    db.close().map_err(|(_, err)| err)?;
+    let error = Grok(home.path().into()).parse(&path, 0, &[]).err().unwrap();
+    assert!(error.to_string().contains("too large"), "{error}");
 
     let db = Connection::open(&path)?;
     db.execute_batch(
@@ -548,6 +612,31 @@ fn structured_results_keep_only_masked_text_blocks() -> Result<()> {
         "{text}"
     );
     assert!(!text.contains("hidden"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_private_key_that_begins_in_a_dropped_block_stays_masked() -> Result<()> {
+    let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+    let rest = json!({"type": "text", "text": format!("hidden\n{end}\nvisible")});
+    for dropped in [
+        json!({"type": "hook", "text": begin}),
+        json!({"type": "hook", "data": {"lines": ["a", begin]}}),
+        json!(begin),
+    ] {
+        let home = tempfile::tempdir()?;
+        let mut host = Host::new(home.path(), ID)?;
+        let out = json!([dropped, rest]);
+        host.tool(1, "Shell", json!({"command": "ls"}), out, json!({}))?;
+        host.turn(0, "go", Some(2))?;
+        host.save(ID, "/work")?;
+        let path = host.close()?;
+        let session = load(home.path(), &path)?;
+        let text = serde_json::to_string(&(&session.events, &session.payloads))?;
+        assert!(text.contains("visible"), "{text}");
+        assert!(!text.contains("hidden"), "{dropped}: {text}");
+        assert!(!text.contains("BEGIN"), "{dropped}: {text}");
+    }
     Ok(())
 }
 
@@ -657,11 +746,15 @@ fn claude(home: &Path, name: &str, calls: &[(i64, &str, String)]) -> Result<Path
 }
 
 fn child(home: &Path) -> Result<PathBuf> {
+    // A directory that no launch names.
+    child_in(home, "/elsewhere/tree")
+}
+
+fn child_in(home: &Path, cwd: &str) -> Result<PathBuf> {
     let mut host = Host::new(home, ID)?;
     host.text(1, "one")?;
     host.turn(0, "go", Some(2))?;
-    // A directory that no launch names.
-    host.save(ID, "/elsewhere/tree")?;
+    host.save(ID, cwd)?;
     host.close()
 }
 
@@ -759,6 +852,68 @@ fn links_a_background_launch_once_a_later_call_prints_the_id() -> Result<()> {
             });
             assert!(edges.len() < 2);
             assert_eq!(found, expected, "{calls:?} child_first={child_first}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_launch_links_only_what_started_while_it_ran() -> Result<()> {
+    let script = (-90, "cat > run.sh <<'EOF'\ngrok -p go\nEOF", String::new());
+    let shown = format!("session_id: {ID}");
+    let failed = || "Exit code 1".to_owned();
+    // The child starts one second before START, in the directory of the launch.
+    for (command, seconds, output, links) in [
+        // It failed before the child started, so the child is someone else's.
+        ("grok -p go", (-9, -5), failed(), 0),
+        ("bash run.sh", (-9, -5), failed(), 0),
+        // The child had started before the launch.
+        ("grok -p go", (1, 2), failed(), 0),
+        ("bash run.sh", (1, 2), failed(), 0),
+        // It started a child and failed afterwards.
+        ("grok -p go", (-9, 60), failed(), 1),
+        ("bash run.sh", (-9, 60), failed(), 1),
+        // Without an error, a launch in the background may return first.
+        ("grok -p go", (-9, -5), "started".into(), 1),
+        ("bash run.sh", (-9, -5), "started".into(), 1),
+    ] {
+        for child_first in [false, true] {
+            let home = tempfile::tempdir()?;
+            let (claude_code, grok) = (ClaudeCode(home.path().into()), Grok(home.path().into()));
+            let run = child_in(home.path(), "/work/lead")?;
+            let mut store = Store::open(":memory:")?;
+            if child_first {
+                store.sync_file(&grok, &run, false)?;
+            }
+            let calls = [
+                script.clone(),
+                (seconds.0, command, output.clone()),
+                (300, "cat out.log", shown.clone()),
+            ];
+            let lead = claude(home.path(), "lead", &calls)?;
+            let log = fs::read_to_string(&lead)?;
+            // The result of the launch comes later than the call.
+            let stamp = |second: i64| {
+                let time = START / 1000 + second;
+                let (h, m, s) = (time / 3600 % 24, time / 60 % 60, time % 60);
+                format!("2026-01-02T{h:02}:{m:02}:{s:02}Z")
+            };
+            let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+            lines[3] = lines[3].replace(&stamp(seconds.0), &stamp(seconds.1));
+            // First without the result, then with it, then with the printed ID.
+            for count in [3, 4, 6] {
+                fs::write(&lead, lines[..count].join("\n") + "\n")?;
+                store.sync_file(&claude_code, &lead, false)?;
+            }
+            if !child_first {
+                store.sync_file(&grok, &run, false)?;
+            }
+            let edges = store.get_lineage_tree(&format!("grok:{ID}"))?.edges;
+            assert_eq!(
+                edges.len(),
+                links,
+                "{command} {seconds:?} {output} {child_first}"
+            );
         }
     }
     Ok(())

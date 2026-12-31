@@ -185,7 +185,7 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             AND EXISTS (SELECT 1 FROM json_each(s.projects) p WHERE p.value=?4)",
     )?;
     let mut stmt = tx.prepare_cached(
-        "SELECT rowid,parent_id,event_index,start_ms,captured,cwd,model,projects,continues FROM invocations
+        "SELECT rowid,parent_id,event_index,start_ms,captured,cwd,model,projects,continues,end_ms FROM invocations
          WHERE wrapped=1 AND start_ms<=?1+?3 AND end_ms>=?1-?4 AND parent_id<>?2
          ORDER BY start_ms DESC,event_index DESC",
     )?;
@@ -226,9 +226,12 @@ fn owner(tx: &Transaction<'_>, child: &Child) -> Result<Option<Claim>> {
             .filter(|_| shared)
             .or_else(|| cwd.clone().filter(|_| cwd == here))
             .filter(|_| !resumes);
-        let later = !resumes
-            && printed.exists(params![parent, child.native_id, index])?
-            && !failed(tx, &parent, index)?;
+        let later = !resumes && printed.exists(params![parent, child.native_id, index])?;
+        let during = (row.get(3)?..=row.get(9)?).contains(&child.started);
+        let error = (later || project.is_some() && !during) && failed(tx, &parent, index)?;
+        let later = later && !error;
+        // A failed call can only have started what began while it ran.
+        let project = project.filter(|_| during || !error);
         calls.push(Call {
             later,
             row: row.get(0)?,

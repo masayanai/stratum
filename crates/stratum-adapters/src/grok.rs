@@ -399,15 +399,30 @@ fn outcome(session: &mut ParsedSession, update: &Value, failed: bool) -> EventKi
 /// Text next to JSON would hide the JSON and its secret keys from the masking, so
 /// JSON is masked before it is joined. Other secrets can continue in the next part.
 fn joined(parts: &[&str]) -> String {
+    joined_shown(parts.iter().map(|part| (true, *part)))
+}
+
+/// `joined` for parts that are not all shown. A private key can begin in one that
+/// is dropped and continue in the next one, so dropped parts have to be passed too.
+fn joined_shown<'a>(parts: impl Iterator<Item = (bool, &'a str)>) -> String {
     let mut output: Vec<Cow<str>> = Vec::new();
     let mut key = false;
-    for part in parts.iter().filter(|part| !part.is_empty()) {
+    for (show, part) in parts.filter(|(_, part)| !part.is_empty()) {
         // JSON is masked on its own, so a private key has to be followed across it.
-        let part = redact::rest_of_key(part, &mut key).map_or(Cow::Borrowed(*part), Cow::Owned);
-        let json = part.trim_start().starts_with(['{', '[', '"'])
+        let part = redact::rest_of_key(part, &mut key).map_or(Cow::Borrowed(part), Cow::Owned);
+        if !show {
+            continue;
+        }
+        let json = match part.trim_start().as_bytes().first() {
             // The masking replaces JSON that would take too much memory.
-            && (!hf_dataset::fits_json_budget(part.as_bytes())
-                || serde_json::from_str::<Value>(&part).is_ok());
+            Some(b'{' | b'[') => {
+                !hf_dataset::fits_json_budget(part.as_bytes())
+                    || serde_json::from_str::<Value>(&part).is_ok()
+            }
+            // A quote can also begin a table, so only a whole JSON string counts.
+            Some(b'"') => serde_json::from_str::<String>(&part).is_ok(),
+            _ => false,
+        };
         output.push(match json || key {
             true => redact::text(&part).into(),
             false => part,
@@ -473,6 +488,15 @@ mod tests {
 
     const ID: &str = "00000000-0000-4000-8000-000000000001";
     const CHILD: &str = "00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn a_large_table_next_to_text_is_not_taken_for_json() {
+        let table = format!("\"name\"{}", ",".repeat(3 << 20));
+        assert!(!hf_dataset::fits_json_budget(table.as_bytes()));
+        assert_eq!(joined(&["status", &table]), format!("status\n{table}"));
+        let secret = Value::from(r#"{"password":"hunter22"}"#).to_string();
+        assert!(!joined(&["status", &secret]).contains("hunter22"));
+    }
 
     fn row(session: &str, second: i64, update: Value) -> String {
         let row = json!({
