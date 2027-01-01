@@ -104,6 +104,9 @@ pub struct SyncReport {
     pub scanned: u32,
     pub updated: u32,
     pub skipped: u32,
+    /// Compressed logs over the size limit. Each also has an entry in `errors`.
+    #[serde(default)]
+    pub too_large: u32,
     pub errors: Vec<String>,
 }
 

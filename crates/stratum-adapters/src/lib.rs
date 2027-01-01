@@ -1,6 +1,7 @@
 //! Local agent logs and Hugging Face-compatible datasets.
 pub mod claude_code;
 pub mod codex;
+mod compressed;
 pub mod dsh;
 pub mod grok;
 mod hf_dataset;
@@ -93,10 +94,31 @@ fn read_log(
     offset: u64,
     limit: u64,
     previous: &[SessionSummary],
+    record: impl FnMut(&mut Option<ParsedSession>, Value),
+) -> Result<ParseBatch> {
+    let mut input = BufReader::new(open_log(path)?);
+    input.seek(SeekFrom::Start(offset))?;
+    read_records(input, offset, limit, previous, record)
+}
+
+fn open_log(path: &Path) -> Result<File> {
+    ensure!(
+        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+        "unsafe session file"
+    );
+    Ok(File::open(path)?)
+}
+
+/// Reads records from `input`, which starts at `offset`.
+fn read_records(
+    input: impl BufRead,
+    offset: u64,
+    limit: u64,
+    previous: &[SessionSummary],
     mut record: impl FnMut(&mut Option<ParsedSession>, Value),
 ) -> Result<ParseBatch> {
     let mut session = previous.first().cloned().map(ParsedSession::new);
-    let next_offset = read_complete_lines(path, offset, limit, |_, line| {
+    let next_offset = read_complete_lines(input, offset, limit, |_, line| {
         // Where records have a length limit, their decoded size has one too.
         if limit != u64::MAX && !hf_dataset::fits_json_budget(line) {
             return Ok(());
@@ -117,17 +139,11 @@ fn read_log(
 // Only advance the byte cursor past a complete, newline-terminated record. Records
 // longer than `limit` bytes are skipped without holding them in memory.
 fn read_complete_lines(
-    path: &Path,
+    mut input: impl BufRead,
     offset: u64,
     limit: u64,
     mut record: impl FnMut(u64, &[u8]) -> Result<()>,
 ) -> Result<u64> {
-    ensure!(
-        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
-        "unsafe session file"
-    );
-    let mut input = BufReader::new(File::open(path)?);
-    input.seek(SeekFrom::Start(offset))?;
     let mut line = Vec::new();
     let mut next_offset = offset;
     loop {

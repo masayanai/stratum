@@ -79,6 +79,12 @@ fn changed_file(kind: &EventKind, mut path: PathBuf) -> Option<PathBuf> {
     let database = log.map(str::to_owned);
     match kind {
         EventKind::Access(_) => return None,
+        // Codex removes a log after it wrote the compressed form next to it. Only then
+        // does that form count.
+        EventKind::Remove(_) if path.extension().is_some_and(|ext| ext == "jsonl") => {
+            path.as_mut_os_string().push(".zst");
+            return Some(path);
+        }
         // Grok databases are only read once the log next to them is gone.
         EventKind::Remove(_) if database.as_deref() != Some("sqlite") => return None,
         _ => {}
@@ -200,6 +206,8 @@ fn database_log_events_name_the_database() {
         (change, "a/log.jsonl", Some("a/log.jsonl")),
         (removal, "a/session.sqlite-wal", Some("a/session.sqlite")),
         (removal, "a/session.sqlite", None),
+        (removal, "a/log.jsonl", Some("a/log.jsonl.zst")),
+        (removal, "a/log.jsonl.zst", None),
         (removal, "a/opencode.db-wal", None),
         (
             EventKind::Access(AccessKind::Any),

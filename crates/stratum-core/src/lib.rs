@@ -56,7 +56,7 @@ fn configure(db: &Connection, reader: bool) -> Result<()> {
 }
 
 /// Upstream Stratum defined v5 and v6. This fork's own v5 and v6 became v7 and v8.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// Raise this when `redact` learns to mask more, so that every index rereads the
 /// local logs once. The masking rules are not part of the schema.
@@ -186,6 +186,12 @@ impl Store {
         if missing("SELECT 1 FROM sqlite_schema WHERE name='printed'")? {
             tx.execute_batch(include_str!("v12.sql"))?;
         }
+        // Generated columns are not part of `table_info`.
+        if missing(
+            "SELECT 1 FROM sqlite_schema WHERE name='sessions' AND sql LIKE '%plain_source%'",
+        )? {
+            tx.execute_batch(include_str!("v13.sql"))?;
+        }
         // An index can be at the current number and still have missed a step above.
         if supported_version(&tx)? != SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -258,9 +264,9 @@ mod migration_locks {
         let db = Connection::open_in_memory()?;
         // Do not let rusqlite's default timeout mask a missing or late setup.
         db.busy_timeout(Duration::ZERO)?;
-        db.execute_batch("PRAGMA user_version = 13; PRAGMA cache_size = -123;")?;
+        db.execute_batch("PRAGMA user_version = 14; PRAGMA cache_size = -123;")?;
         let error = configure(&db, false).unwrap_err();
-        assert_eq!(error.to_string(), "unsupported index version 13");
+        assert_eq!(error.to_string(), "unsupported index version 14");
         let timeout: u32 = db.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         let cache: i32 = db.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
         assert_eq!(timeout, 5000);
@@ -273,7 +279,7 @@ mod migration_locks {
         use std::sync::{mpsc, Barrier};
 
         let dir = tempfile::tempdir()?;
-        for version in [0, 13, -1] {
+        for version in [0, 14, -1] {
             let path = dir.path().join(format!("contended-{version}.db"));
             let mut writer = Connection::open(&path)?;
             writer.execute_batch(
@@ -321,7 +327,7 @@ mod migration_locks {
                 Ok(())
             })?;
             let actual: i32 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(actual, if version == 0 { 12 } else { version });
+            assert_eq!(actual, if version == 0 { 13 } else { version });
             if version != 0 {
                 let sql: String =
                     writer.query_one("SELECT sql FROM sqlite_schema", [], |r| r.get(0))?;
@@ -334,7 +340,7 @@ mod migration_locks {
     #[test]
     fn version_committed_after_preflight_prevents_wal_and_ddl() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [13, -1] {
+        for version in [14, -1] {
             let path = dir.path().join(format!("race-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             other.pragma_update(None, "user_version", version)?;
@@ -367,7 +373,7 @@ mod migration_locks {
     #[test]
     fn version_committed_after_wal_is_rejected_before_schema_ddl() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [13, -1] {
+        for version in [14, -1] {
             let path = dir.path().join(format!("after-wal-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             let schema = Store::prepare_schema(&mut db)?;
@@ -395,7 +401,7 @@ mod migration_locks {
     #[test]
     fn competing_writer_is_locked_out_until_wal_switch_finishes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [13, -1] {
+        for version in [14, -1] {
             let path = dir.path().join(format!("locked-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             let mut switch = prepare_wal(&mut db)?.expect("rollback journal needs WAL");
@@ -508,7 +514,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
         let db = &store.db;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            12
+            13
         );
         assert_eq!(
             db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
@@ -588,7 +594,13 @@ fn upgrades_reread_grown_local_logs_from_the_start() -> Result<()> {
     let to_v6 = "ALTER TABLE invocations DROP COLUMN continues;
          ALTER TABLE invocations DROP COLUMN uncounted;
          PRAGMA user_version = 6;";
-    let to_v4 = "DROP TABLE hf_redactions; PRAGMA user_version = 4;";
+    let to_v4 = "DROP TABLE hf_redactions;
+         DROP INDEX by_rollout;
+         ALTER TABLE sessions DROP COLUMN rollout_path;
+         ALTER TABLE sessions DROP COLUMN plain_source;
+         ALTER TABLE sessions ADD COLUMN rollout_path TEXT;
+         CREATE INDEX by_rollout ON sessions(rollout_path);
+         PRAGMA user_version = 4;";
     let to_v8 =
         "DROP TABLE printed; ALTER TABLE launchers DROP COLUMN projects; PRAGMA user_version = 8;";
     for steps in [

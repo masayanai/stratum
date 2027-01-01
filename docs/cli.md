@@ -187,7 +187,7 @@ Global `--state` and `--format` options work with every command. `stratum-cli --
 | `stratum-cli sync` | Discovers and incrementally indexes local harness logs. |
 | `stratum-cli sync --force-full` | Reparses sources even when their stored cursors have not changed. |
 
-`sync` returns `scanned`, `updated`, `skipped`, and `errors`. A nonempty `errors` array produces exit code 6 while preserving the report on stdout.
+`sync` returns `scanned`, `updated`, `skipped`, `too_large`, and `errors`. `too_large` counts compressed logs that were left out because they decode to more than the limit; each also has an entry in `errors`. A nonempty `errors` array produces exit code 6 while preserving the report on stdout.
 
 ### Session and Project Queries
 

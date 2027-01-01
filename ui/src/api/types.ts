@@ -197,6 +197,8 @@ export interface SyncReport {
   scanned: number;
   updated: number;
   skipped: number;
+  /** Compressed logs over the size limit. Each also has an entry in `errors`. */
+  too_large: number;
   errors: string[];
 }
 

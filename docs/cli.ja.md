@@ -187,7 +187,7 @@ FTS と短い語への振り分けでは、`remove_diacritics 1` でトークナ
 | `stratum-cli sync` | ローカルハーネスのログを検出し、増分索引化する。 |
 | `stratum-cli sync --force-full` | 保存済みカーソルが変化していない取得元も再解析する。 |
 
-`sync` は `scanned`、`updated`、`skipped`、`errors` を返す。`errors` が空でない場合は終了コード 6 を返しつつ、レポートを標準出力へ保持する。
+`sync` は `scanned`、`updated`、`skipped`、`too_large`、`errors` を返す。`too_large` は展開後のサイズが上限を超えるため読み飛ばした圧縮ログの数で、それぞれ `errors` にも記録される。`errors` が空でない場合は終了コード 6 を返しつつ、レポートを標準出力へ保持する。
 
 ### セッションとプロジェクトの検索
 

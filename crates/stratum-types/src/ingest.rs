@@ -55,6 +55,25 @@ pub struct ParseBatch {
     pub next_offset: u64,
 }
 
+/// A compressed log that decodes to more than an adapter accepts. The index skips and
+/// counts it, and keeps what it already holds of that session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge {
+    pub limit: u64,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "skipped, as it decodes to more than {} bytes",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// Per-session SQLite high-water mark and a key for tied or deleted rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DatabaseCursor {
