@@ -112,17 +112,30 @@ pub(crate) fn record_call(
 }
 
 /// The launcher reported a child in the output of this call. That shows what the call
-/// starts, even if its script is unknown.
-pub(crate) fn record_report(tx: &Connection, session: &str, call: &str, cli: &str) -> Result<()> {
+/// starts if its script is unknown. Returns false if the call itself names only others.
+pub(crate) fn record_report(tx: &Connection, session: &str, call: &str, cli: &str) -> Result<bool> {
+    if cli != "codex" && cli != "grok" {
+        return Ok(false);
+    }
+    let named: Option<bool> = tx
+        .prepare_cached(
+            "SELECT max(l.runs IS NOT NULL OR l.target=?3) FROM launchers l JOIN invocations i
+                ON l.session_id=i.parent_id AND l.event_index=i.event_index
+             WHERE i.parent_id=?1 AND i.call_id=?2",
+        )?
+        .query_row(params![session, call, cli], |r| r.get(0))?;
+    if named == Some(false) {
+        return Ok(false);
+    }
     tx.prepare_cached(
         "INSERT INTO launchers(session_id,event_index,target)
          SELECT parent_id,event_index,?3 FROM invocations i
-         WHERE parent_id=?1 AND call_id=?2 AND wrapped=1 AND NOT EXISTS (
+         WHERE parent_id=?1 AND call_id=?2 AND NOT EXISTS (
             SELECT 1 FROM launchers l WHERE l.session_id=i.parent_id
                 AND l.event_index=i.event_index AND l.target=?3)",
     )?
     .execute(params![session, call, cli])?;
-    Ok(())
+    Ok(true)
 }
 
 struct Child {

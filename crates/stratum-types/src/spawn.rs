@@ -271,6 +271,18 @@ const MAX_NESTING: usize = 8;
 // Marks where a here-document was. Control characters never start a real word.
 const DOCUMENT: &str = "\u{1}";
 const LAUNCHER: &str = "record_dispatch_grant.py";
+/// Options of `uv run` that take the next word as their value.
+const UV_VALUES: &[&str] = &[
+    "--project",
+    "--directory",
+    "--python",
+    "-p",
+    "--with",
+    "--extra",
+    "--group",
+    "--package",
+    "--env-file",
+];
 const HARNESSES: &[&str] = &["codex", "claude", "opencode", "pi", "dsh", "grok"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "source", "."];
 /// Programs that run their arguments in the same directory.
@@ -546,25 +558,34 @@ fn launcher_arguments<'a>(exe: &'a str, args: &'a [String]) -> Option<&'a [Strin
         let starts =
             |s: &String| python(program(s)) || s.starts_with('$') || file_name(s) == LAUNCHER;
         let at = args.iter().position(starts)?;
-        // Only options and their values come before the program.
-        if (1..at).any(|i| ![&args[i], &args[i - 1]].iter().any(|s| s.starts_with('-'))) {
+        // Only options and their values come before the program, and maybe `--`.
+        let before = |i: usize| match args[i].as_str() {
+            "--" => i + 1 == at,
+            arg => arg.starts_with('-') || UV_VALUES.contains(&args[i - 1].as_str()),
+        };
+        if !(1..at).all(before) {
             return None;
         }
         (script, args) = (program(&args[at]), &args[at + 1..]);
     }
     if python(script) || script.starts_with('$') {
-        let at = args.iter().position(|s| !s.starts_with('-'));
-        let next = at.map(|at| (file_name(&args[at]), at));
         // After `-c` and `-m`, no script follows.
         let inline = |s: &String| !s.starts_with("--") && s.contains(['c', 'm']);
-        match next {
-            Some((name, at)) if name.ends_with(".py") || python(script) => {
-                if args[..at].iter().any(inline) {
-                    return None;
-                }
-                (script, args) = (name, &args[at + 1..]);
+        let mut at = 0;
+        while let Some(option) = args.get(at).filter(|s| s.starts_with('-')) {
+            if python(script) && inline(option) {
+                return None;
             }
-            _ => {}
+            at += if option == "-X" || option == "-W" {
+                2
+            } else {
+                1
+            };
+        }
+        if let Some(path) = args.get(at) {
+            if python(script) || path.ends_with(".py") {
+                (script, args) = (file_name(path), &args[at + 1..]);
+            }
         }
     }
     let variable = script.starts_with('$');
@@ -865,6 +886,8 @@ mod tests {
             (format!("X=0 {run} --cli codex --binary codex \\\n --launch --argv-json '[\"exec\",\"-\"]' < brief.md"), Codex),
             ("timeout 3600 python3 -B \"$LAUNCH\" --launch --cli=codex --argv-json \"$A\"".into(), Codex),
             ("\"$PY\" -B scripts/harness_launcher.py run record_dispatch_grant.py -- --cli grok $MODE".into(), Grok),
+            ("python3 -X dev -W error record_dispatch_grant.py --cli codex --launch".into(), Codex),
+            ("uv run -- python -B record_dispatch_grant.py --cli codex --launch".into(), Codex),
             ("env -u TOKEN uv run --locked --project x python scripts/record_dispatch_grant.py --launch --cli grok --flags '-x'".into(), Grok),
             ("/opt/ah/record_dispatch_grant.py --cli codex --launch --argv-json '[]'".into(), Codex),
             ("out=$(python3 scripts/record_dispatch_grant.py --policy p --cli codex --launch --argv-json '[]')".into(), Codex),
@@ -891,6 +914,8 @@ mod tests {
             "python3 -Bc 'print(1)' record_dispatch_grant.py --cli codex --launch",
             "python3 lint.py record_dispatch_grant.py --cli codex --launch --argv-json '[]'",
             "python3 -m py_compile record_dispatch_grant.py --cli codex --launch",
+            "uv run -- echo python3 record_dispatch_grant.py --cli grok --launch",
+            "uv run --locked echo python3 record_dispatch_grant.py --cli grok --launch",
             "uv run --locked ruff check record_dispatch_grant.py --cli codex --launch",
             "uv run ruff check record_dispatch_grant.py --cli codex --launch",
             "wc -l record_dispatch_grant.py --cli codex --launch",

@@ -651,16 +651,33 @@ fn a_report_shows_what_an_unknown_script_started_but_never_an_older_session() ->
 }
 
 #[test]
-fn a_report_about_another_harness_does_not_hide_the_child_of_a_direct_launch() -> Result<()> {
-    let mut lead = parent("lead");
-    call(&mut lead, 2 * HOUR, "codex exec - < brief.md");
-    let other = report(&id(7)).replace("codex", "grok");
-    let output = format!("session_id: {}\n{other}", id(1));
-    printed(&mut lead, 2 * HOUR + 9000, &output);
+fn a_report_that_does_not_fit_the_launch_is_no_evidence() -> Result<()> {
+    let grok = |id: &str| report(id).replace("codex", "grok");
     let review = child(&id(1), 2 * HOUR + 4000, "jobs/one/wt");
-    links(&[lead.clone(), review.clone()])?;
-    let found = edges(&[lead, review], &id(1))?;
-    assert_eq!(found, [("claude:lead".into(), 0, 1.0)]);
+    let mut other = child(&id(7), 2 * HOUR + 5000, "jobs/two/wt");
+    other.summary.harness = HarnessKind::Grok;
+    for command in [
+        "codex exec - < brief.md",
+        "dispatch_worker worker-reviewer codex codex exec - < brief.md",
+    ] {
+        let run = |output: &str| {
+            let mut lead = parent("lead");
+            call(&mut lead, 2 * HOUR, command);
+            printed(&mut lead, 2 * HOUR + 9000, output);
+            [lead, review.clone(), other.clone()]
+        };
+        // The label names the child, and the report belongs to something that it read.
+        let both = run(&format!("session_id: {}\n{}", id(1), grok(&id(7))));
+        assert_eq!(links(&both)?, [link("lead", 0, &id(1))], "{command}");
+        assert_eq!(edges(&both, &id(1))?, [("claude:lead".into(), 0, 1.0)]);
+        // On its own, it says nothing. Neither do the reports of two children.
+        for output in [
+            grok(&id(7)),
+            format!("{}\n{}", report(&id(1)), report(&id(7))),
+        ] {
+            assert_eq!(links(&run(&output))?, [], "{command}: {output}");
+        }
+    }
     Ok(())
 }
 

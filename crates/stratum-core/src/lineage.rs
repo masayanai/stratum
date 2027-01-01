@@ -27,37 +27,43 @@ static CHILD_SESSION: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// The harness and the ID of each child that the shared launcher reports.
-fn reported_children(output: &str) -> impl Iterator<Item = (&str, &str)> {
-    CHILD_SESSION
+/// What an output says about sessions.
+enum Report<'a> {
+    /// The launcher reports one child, with this harness and ID.
+    One(&'a str, &'a str),
+    /// The launcher reports several children. None of them belongs to a certain call.
+    Several,
+    None,
+}
+
+fn report(output: &str) -> Report<'_> {
+    let mut children = CHILD_SESSION
         .captures_iter(output)
         .map(|found| found.extract())
         .map(|(_, [harness, id])| (harness, id))
-        .filter(|(_, id)| is_uuid(id))
-}
-
-/// The child that the launcher reports, if the output holds the report of only one.
-fn reported_child(output: &str) -> Option<(&str, &str)> {
-    let mut children = reported_children(output);
-    let first = children.next()?;
-    children.all(|child| child == first).then_some(first)
+        .filter(|(_, id)| is_uuid(id));
+    match children.next() {
+        None => Report::None,
+        Some(first) if children.all(|child| child == first) => Report::One(first.0, first.1),
+        Some(_) => Report::Several,
+    }
 }
 
 /// The only session that a result names with a label such as `session_id:`. A
 /// result with several IDs is a list of sessions, not the report of a child. What
 /// the launcher reports counts before any other label, such as one in a child's answer.
 fn printed_session(output: &str) -> Option<String> {
-    fn only(mut ids: impl Iterator<Item = String>) -> Option<String> {
-        let first = ids.next()?;
-        ids.all(|id| id == first).then_some(first)
+    match report(output) {
+        Report::One(_, id) => return Some(id.to_owned()),
+        Report::Several => return None,
+        Report::None => {}
     }
-    if let Some((_, id)) = reported_child(output) {
-        return Some(id.to_owned());
-    }
-    let labels = SESSION_ID
+    let mut ids = SESSION_ID
         .captures_iter(output)
-        .map(|found| found[1].trim_end_matches(['.', ':']).to_owned());
-    only(labels.filter(|id| is_uuid(id)))
+        .map(|found| found[1].trim_end_matches(['.', ':']).to_owned())
+        .filter(|id| is_uuid(id));
+    let first = ids.next()?;
+    ids.all(|id| id == first).then_some(first)
 }
 
 /// Remember an ID that a call prints after an earlier one launched something.
@@ -173,13 +179,16 @@ pub(crate) fn record(
                 return Ok(false);
             };
             // A command that names its harness can show the report of another one's child.
-            let reported = reported_child(out).filter(|(cli, _)| match wrapped {
-                true => matches!(*cli, "codex" | "grok"),
-                false => !native && *cli == target,
-            });
-            if let (true, Some((cli, _))) = (wrapped, reported) {
-                wrappers::record_report(tx, &s.id, call_id, cli)?;
-            }
+            let reported = match report(out) {
+                Report::One(cli, id) if !native => {
+                    let fits = match wrapped {
+                        true => wrappers::record_report(tx, &s.id, call_id, cli)?,
+                        false => cli == target,
+                    };
+                    fits.then(|| id.to_owned())
+                }
+                _ => None,
+            };
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
             let failed = native
@@ -194,8 +203,9 @@ pub(crate) fn record(
                 if failed {
                     return None;
                 }
-                let child = reported.map(|(_, id)| id.to_owned());
-                let id = child.or_else(|| SESSION_ID.captures(out).map(|c| c[1].to_owned()));
+                // The label inside a report that does not count says nothing either.
+                let rest = CHILD_SESSION.replace_all(out, "");
+                let id = reported.or_else(|| SESSION_ID.captures(&rest).map(|c| c[1].to_owned()));
                 id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
             });
             // Claude and Grok report the ID of every child they start. An error
