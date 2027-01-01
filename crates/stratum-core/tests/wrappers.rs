@@ -643,7 +643,24 @@ fn a_report_shows_what_an_unknown_script_started_but_never_an_older_session() ->
     two.summary.id = "claude:two".into();
     two.summary.native_id = "two".into();
     two.summary.source_path = "/logs/two.jsonl".into();
-    assert_eq!(edges(&[one, two, review], &id(1))?, []);
+    assert_eq!(links(&[one, two, review.clone()])?, []);
+    // It shows the reports of two children, as when it reads old logs.
+    let both = format!("{}\n{}", report(&id(1)), report(&id(7)));
+    assert_eq!(links(&[run(2 * HOUR, &both), review])?, []);
+    Ok(())
+}
+
+#[test]
+fn a_report_about_another_harness_does_not_hide_the_child_of_a_direct_launch() -> Result<()> {
+    let mut lead = parent("lead");
+    call(&mut lead, 2 * HOUR, "codex exec - < brief.md");
+    let other = report(&id(7)).replace("codex", "grok");
+    let output = format!("session_id: {}\n{other}", id(1));
+    printed(&mut lead, 2 * HOUR + 9000, &output);
+    let review = child(&id(1), 2 * HOUR + 4000, "jobs/one/wt");
+    links(&[lead.clone(), review.clone()])?;
+    let found = edges(&[lead, review], &id(1))?;
+    assert_eq!(found, [("claude:lead".into(), 0, 1.0)]);
     Ok(())
 }
 

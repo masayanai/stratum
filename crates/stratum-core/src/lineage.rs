@@ -22,7 +22,7 @@ static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
 // that is JSON itself has escaped quotes.
 static CHILD_SESSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\bchild-session: \{\\*"harness\\*": \\*"([a-z-]+)\\*", \\*"session_id\\*": \\*"([0-9A-Za-z-]+)\\*""#,
+        r#"\bchild-session: \{\\*"harness\\*": \\*"([a-z-]+)\\*", \\*"session_id\\*": \\*"([0-9A-Za-z-]+)\\*"[,}]"#,
     )
     .unwrap()
 });
@@ -36,6 +36,13 @@ fn reported_children(output: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter(|(_, id)| is_uuid(id))
 }
 
+/// The child that the launcher reports, if the output holds the report of only one.
+fn reported_child(output: &str) -> Option<(&str, &str)> {
+    let mut children = reported_children(output);
+    let first = children.next()?;
+    children.all(|child| child == first).then_some(first)
+}
+
 /// The only session that a result names with a label such as `session_id:`. A
 /// result with several IDs is a list of sessions, not the report of a child. What
 /// the launcher reports counts before any other label, such as one in a child's answer.
@@ -44,8 +51,8 @@ fn printed_session(output: &str) -> Option<String> {
         let first = ids.next()?;
         ids.all(|id| id == first).then_some(first)
     }
-    if reported_children(output).next().is_some() {
-        return only(reported_children(output).map(|(_, id)| id.to_owned()));
+    if let Some((_, id)) = reported_child(output) {
+        return Some(id.to_owned());
     }
     let labels = SESSION_ID
         .captures_iter(output)
@@ -154,15 +161,24 @@ pub(crate) fn record(
         } if !call_id.is_empty() => {
             let out = payload.output.as_deref().unwrap_or(output_preview);
             record_printed(tx, s, e.index, out)?;
-            let Some(native) = tx
-                .prepare_cached("SELECT native FROM invocations WHERE parent_id=? AND call_id=?")?
-                .query_row(params![s.id, call_id], |r| r.get::<_, bool>(0))
+            let Some((native, wrapped, target)) = tx
+                .prepare_cached(
+                    "SELECT native,wrapped,target FROM invocations WHERE parent_id=? AND call_id=?",
+                )?
+                .query_row(params![s.id, call_id], |r| {
+                    Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get::<_, String>(2)?))
+                })
                 .optional()?
             else {
                 return Ok(false);
             };
-            if let Some((harness, _)) = reported_children(out).next().filter(|_| !native) {
-                wrappers::record_report(tx, &s.id, call_id, harness)?;
+            // A command that names its harness can show the report of another one's child.
+            let reported = reported_child(out).filter(|(cli, _)| match wrapped {
+                true => matches!(*cli, "codex" | "grok"),
+                false => !native && *cli == target,
+            });
+            if let (true, Some((cli, _))) = (wrapped, reported) {
+                wrappers::record_report(tx, &s.id, call_id, cli)?;
             }
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
@@ -178,7 +194,7 @@ pub(crate) fn record(
                 if failed {
                     return None;
                 }
-                let child = reported_children(out).next().map(|(_, id)| id.to_owned());
+                let child = reported.map(|(_, id)| id.to_owned());
                 let id = child.or_else(|| SESSION_ID.captures(out).map(|c| c[1].to_owned()));
                 id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
             });

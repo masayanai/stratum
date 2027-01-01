@@ -249,7 +249,13 @@ fn version_14_rereads_only_the_logs_that_mention_the_shared_launcher() -> Result
             "python3 record_dispatch_grant.py --cli grok",
         ),
         ("c-output", "child-session: {", "{}"),
-        ("d-plain", "a child session", "dispatch"),
+        // A variable holds the path of the launcher.
+        (
+            "d-variable",
+            "clipped",
+            "python3 $LAUNCH --cli=codex --argv-json x",
+        ),
+        ("e-plain", "a child session", "dispatch"),
     ]
     .into_iter()
     .enumerate()
@@ -269,7 +275,7 @@ fn version_14_rereads_only_the_logs_that_mention_the_shared_launcher() -> Result
     }
     db.execute_batch("PRAGMA user_version = 13;")?;
     // The second open must not reread anything again.
-    for expected in [[-1, -1, -1, 7], [7; 4]] {
+    for expected in [[-1, -1, -1, -1, 7], [7; 5]] {
         drop(Store::open(&path)?);
         let mut stmt = db.prepare("SELECT modified_ns FROM sources ORDER BY path")?;
         let stamps: Vec<i64> = stmt
