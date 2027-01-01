@@ -208,6 +208,8 @@ impl ShellCommand {
             }
             if let Some(harness) = headless(exe, args) {
                 self.launch(harness, args, cwd.as_deref(), &segment, false);
+            } else if let Some((harness, args)) = dispatched(exe, args, &segment) {
+                self.launch(harness, &args, cwd.as_deref(), &segment, true);
             } else if !HARNESSES.contains(&exe) && !INERT.contains(&exe) {
                 // `dispatch reviewer codex exec ...` passes a whole command on.
                 let passed = (0..args.len()).find_map(|at| {
@@ -268,6 +270,19 @@ fn literal(segment: &str, word: &str) -> bool {
 const MAX_NESTING: usize = 8;
 // Marks where a here-document was. Control characters never start a real word.
 const DOCUMENT: &str = "\u{1}";
+const LAUNCHER: &str = "record_dispatch_grant.py";
+/// Options of `uv run` that take the next word as their value.
+const UV_VALUES: &[&str] = &[
+    "--project",
+    "--directory",
+    "--python",
+    "-p",
+    "--with",
+    "--extra",
+    "--group",
+    "--package",
+    "--env-file",
+];
 const HARNESSES: &[&str] = &["codex", "claude", "opencode", "pi", "dsh", "grok"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "source", "."];
 /// Programs that run their arguments in the same directory.
@@ -533,6 +548,106 @@ fn option<'a>(args: &'a [String], keys: &[&str]) -> Option<&'a str> {
     })
 }
 
+/// The arguments for the shared launcher of agent-harness, if this command runs it:
+/// `python3 launcher.py run record_dispatch_grant.py -- ARGUMENT...`, or without the
+/// part up to `run`. A variable can hold the path of Python or of the script.
+fn launcher_arguments<'a>(exe: &'a str, args: &'a [String]) -> Option<&'a [String]> {
+    let python = |exe: &str| exe.starts_with("python");
+    let (mut script, mut args) = (exe, args);
+    if exe == "uv" && args.first().is_some_and(|s| s == "run") {
+        let starts =
+            |s: &String| python(program(s)) || s.starts_with('$') || file_name(s) == LAUNCHER;
+        let at = args.iter().position(starts)?;
+        // Only options and their values come before the program, and maybe `--`.
+        let before = |i: usize| match args[i].as_str() {
+            "--" => i + 1 == at,
+            arg => arg.starts_with('-') || UV_VALUES.contains(&args[i - 1].as_str()),
+        };
+        if !(1..at).all(before) {
+            return None;
+        }
+        (script, args) = (program(&args[at]), &args[at + 1..]);
+    }
+    if python(script) || script.starts_with('$') {
+        // After `-c` and `-m`, no script follows.
+        let inline = |s: &String| !s.starts_with("--") && s.contains(['c', 'm']);
+        let mut at = 0;
+        while let Some(option) = args.get(at).filter(|s| s.starts_with('-')) {
+            if python(script) && inline(option) {
+                return None;
+            }
+            at += if option == "-X" || option == "-W" {
+                2
+            } else {
+                1
+            };
+        }
+        if let Some(path) = args.get(at) {
+            if python(script) || path.ends_with(".py") {
+                (script, args) = (file_name(path), &args[at + 1..]);
+            }
+        }
+    }
+    let variable = script.starts_with('$');
+    match args {
+        [run, name, rest @ ..]
+            if run == "run"
+                && file_name(name) == LAUNCHER
+                && (variable || script.ends_with(".py")) =>
+        {
+            Some(rest)
+        }
+        _ if script == LAUNCHER => Some(args),
+        _ if variable && option(args, &["--argv-json"]).is_some() => Some(args),
+        _ => None,
+    }
+}
+
+/// Whether the launcher starts something. Without `--launch`, it only checks its
+/// arguments. A variable can hold that option, if it is not a value or a file.
+fn starts_worker(args: &[String]) -> bool {
+    let takes_value = |s: &String| {
+        s.starts_with("--") && s != "--" && !s.contains('=') || s.ends_with(['<', '>'])
+    };
+    let launch = args.iter().enumerate().any(|(i, arg)| {
+        arg == "--launch" || arg.starts_with('$') && (i == 0 || !takes_value(&args[i - 1]))
+    });
+    launch && !args.iter().any(|s| s == "--dry-run")
+}
+
+/// A launch by the shared launcher or by its shell function `dispatch_worker ACTOR CLI
+/// BINARY ARGUMENT...`, with the arguments for the CLI.
+fn dispatched(exe: &str, args: &[String], segment: &str) -> Option<(HarnessKind, Vec<String>)> {
+    let cli = |name: &str| match name {
+        "codex" => Some(HarnessKind::Codex),
+        "grok" => Some(HarnessKind::Grok),
+        _ => None,
+    };
+    if exe == "dispatch_worker" {
+        let [_, name, _, passed @ ..] = args else {
+            return None;
+        };
+        return Some((cli(name)?, passed.to_vec()));
+    }
+    let args = launcher_arguments(exe, args).filter(|args| starts_worker(args))?;
+    let harness = cli(option(args, &["--cli"])?)?;
+    let mut passed = Vec::new();
+    if let Some(model) = option(args, &["--model"]) {
+        passed.extend(["--model".into(), model.to_owned()]);
+    }
+    // Masking saw the JSON as it is written. Decoding an escape could reveal a secret.
+    let argv: Vec<String> = option(args, &["--argv-json"])
+        .filter(|json| segment.contains(json) && !json.contains('\\'))
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    // The launcher adds this if it is missing.
+    if harness == HarnessKind::Codex && argv.first().is_none_or(|s| s != "exec") {
+        passed.push("exec".into());
+    }
+    passed.extend(argv);
+    Some((harness, passed))
+}
+
 /// Options after a bare `--` belong to the prompt.
 fn asks_for_help(args: &[String]) -> bool {
     args.first().is_some_and(|s| s == "help")
@@ -760,6 +875,89 @@ mod tests {
             launches("dispatch claude -p go"),
             [(HarnessKind::ClaudeCode, true)]
         );
+    }
+
+    #[test]
+    fn finds_launches_by_the_shared_launcher() {
+        use HarnessKind::{Codex, Grok};
+        let run = "python3 scripts/harness_launcher.py run record_dispatch_grant.py --";
+        for (text, harness) in [
+            (format!("{run} --actor worker-reviewer --cli grok --binary grok --model grok-4.7 --brief \"$BRIEF\" \"${{INPUTS[@]}}\" $MODE --argv-json \"$ARGV\" < /dev/null > \"$LOG\" 2> \"$OUT\""), Grok),
+            (format!("X=0 {run} --cli codex --binary codex \\\n --launch --argv-json '[\"exec\",\"-\"]' < brief.md"), Codex),
+            ("timeout 3600 python3 -B \"$LAUNCH\" --launch --cli=codex --argv-json \"$A\"".into(), Codex),
+            ("\"$PY\" -B scripts/harness_launcher.py run record_dispatch_grant.py -- --cli grok $MODE".into(), Grok),
+            ("python3 -X dev -W error record_dispatch_grant.py --cli codex --launch".into(), Codex),
+            ("uv run -- python -B record_dispatch_grant.py --cli codex --launch".into(), Codex),
+            ("env -u TOKEN uv run --locked --project x python scripts/record_dispatch_grant.py --launch --cli grok --flags '-x'".into(), Grok),
+            ("/opt/ah/record_dispatch_grant.py --cli codex --launch --argv-json '[]'".into(), Codex),
+            ("out=$(python3 scripts/record_dispatch_grant.py --policy p --cli codex --launch --argv-json '[]')".into(), Codex),
+            ("dispatch_worker worker-reviewer codex codex exec --sandbox read-only - < \"$BRIEF\"".into(), Codex),
+            ("HOOKS=0 dispatch_worker worker-reviewer grok grok \\\n --sandbox read-only --prompt-file \"$BRIEF\"".into(), Grok),
+            ("(unset -v TOKEN && dispatch_worker worker-reviewer grok $(readlink -f x) --prompt-file y)".into(), Grok),
+        ] {
+            assert_eq!(launches(&text), [(harness, true)], "{text}");
+            assert!(SpawnHint::from_shell(Some(&text), &Value::Null, None).is_none());
+        }
+        for text in [
+            // Its function in the shell, where the CLI is a variable.
+            "dispatch_worker() {\n python3 l.py run record_dispatch_grant.py -- --cli \"$cli\" --launch --argv-json \"$a\"\n}",
+            "python3 scripts/record_dispatch_grant.py --cli grok --argv-json '[]'",
+            "python3 scripts/record_dispatch_grant.py --cli grok --dry-run --argv-json \"$A\"",
+            "python3 scripts/record_dispatch_grant.py --cli cursor-agent --launch --argv-json '[]'",
+            "python3 scripts/record_dispatch_grant.py --launch --argv-json '[]'",
+            "grep -rn record_dispatch_grant.py --cli grok --launch .",
+            "git log -S --argv-json --cli grok --launch",
+            "uv sync record_dispatch_grant.py --cli grok --launch",
+            "python3 other.py --cli grok --launch",
+            "python3 other.py --cli grok --launch --argv-json '[]'",
+            "python3 -c 'print(1)' record_dispatch_grant.py --cli codex --launch --argv-json '[]'",
+            "python3 -Bc 'print(1)' record_dispatch_grant.py --cli codex --launch",
+            "python3 lint.py record_dispatch_grant.py --cli codex --launch --argv-json '[]'",
+            "python3 -m py_compile record_dispatch_grant.py --cli codex --launch",
+            "uv run -- echo python3 record_dispatch_grant.py --cli grok --launch",
+            "uv run --locked echo python3 record_dispatch_grant.py --cli grok --launch",
+            "uv run --locked ruff check record_dispatch_grant.py --cli codex --launch",
+            "uv run ruff check record_dispatch_grant.py --cli codex --launch",
+            "wc -l record_dispatch_grant.py --cli codex --launch",
+            // No `--launch`, and these variables hold values.
+            "python3 record_dispatch_grant.py --cli grok --argv-json \"$ARGV\" < \"$BRIEF\" > \"$LOG\"",
+            "dispatch_worker worker-reviewer grok",
+            "echo dispatch_worker worker-reviewer grok grok",
+            "dispatch_worker worker-reviewer agy agy --prompt x",
+            "dispatch_worker",
+            "cmd=(python3 record_dispatch_grant.py --cli grok --launch)",
+        ] {
+            assert_eq!(launches(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn the_shared_launcher_passes_on_model_directory_and_session() {
+        let id = "00000000-0000-4000-8000-00000000000a";
+        let launch = |argv: &str| {
+            let text = format!(
+                "python3 record_dispatch_grant.py --cli codex --model tiny --launch --argv-json '{argv}'"
+            );
+            let hint = &read(&text).launches[0];
+            (hint.hint.clone(), hint.continues)
+        };
+        let (hint, continues) = launch(r#"["--cd","/srv/a/b","-"]"#);
+        assert_eq!(hint.model.as_deref(), Some("tiny"));
+        assert_eq!(hint.cwd.as_deref(), Some("/srv/a/b"));
+        assert_eq!((hint.native_id, continues), (None, Continues::Nothing));
+        for argv in [
+            format!(r#"["exec","resume","{id}","-"]"#),
+            format!(r#"["resume","{id}","-"]"#),
+        ] {
+            let (hint, continues) = launch(&argv);
+            assert_eq!(hint.native_id.as_deref(), Some(id));
+            assert_eq!(continues, Continues::Named);
+        }
+        // A word in pieces, or an escape, could hide a secret that masking did not see.
+        let text = r#"python3 record_dispatch_grant.py --cli codex --launch --argv-json '["--model","sk-\u00312345678","--","xsk-12345678"]'"#;
+        assert_eq!(read(text).launches[0].hint.model, None);
+        let text = r#"python3 record_dispatch_grant.py --cli codex --launch --model "to"ken --argv-json '["-C","/srv/a/to\u006ben"]'"#;
+        assert!(!format!("{:?}", read(text).launches[0].hint).contains("token"));
     }
 
     #[test]

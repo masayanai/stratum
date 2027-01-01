@@ -12,7 +12,7 @@ stratum/
 │   ├── stratum-types/      # Shared trajectory model, IPC/analytics/ingest traits, path normalization, shell spawn parser
 │   ├── stratum-adapters/   # 7 local harness adapters, Hugging Face dataset import/export, secret redaction
 │   ├── stratum-analytics/  # Pure-Rust phases, anomalies, MinHash/TF-IDF similarity, PAM clustering, narrative digests
-│   ├── stratum-core/       # SQLite WAL v13 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
+│   ├── stratum-core/       # SQLite WAL v14 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
 │   └── stratum-cli/        # Authenticated loopback RPC client with JSON/JSONL/table output
 ├── src-tauri/              # Tauri v2 desktop binary (13 async IPC commands, CLI bridge, window & event wiring)
 ├── ui/                     # React 19 + TypeScript + Vite frontend with @tanstack/react-virtual
@@ -26,11 +26,11 @@ stratum/
 | `stratum-types` | `serde`, `serde_json`, `anyhow`, `shell-words` | Canonical wire structs (`SessionSummary`, `TrajectoryEvent`, `LineageEdge`, `SessionFilter`, `SessionProfile`), `HarnessAdapter` and `Analytics` traits, cross-platform `home_dir`/`project_key`/`normalize_cwd`, and non-executing `SpawnHint::from_shell`. |
 | `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `parquet-format-safe`, `zstd`, `flate2`, `regex`, `time`, `sha2`, `tempfile`, `libc` (Unix), `windows-sys` (Windows) | Auto-discovery and parsing for 7 local harnesses, bounded HF dataset import, private atomic export, bundled SWE sample (`include_bytes!`), v2 import identities, and pre-index/pre-export secret redaction. |
 | `stratum-analytics` | `stratum-types` (pure `std`) | 7-phase cognitive classifier, 5 behavioral anomaly detectors, 64-permutation MinHash + sparse TF-IDF cosine engine, medoid clustering, and English digest/TTS generator. |
-| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v13 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
+| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v14 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
 | `stratum-cli` | `stratum-types`, `clap`, `serde`, `serde_json`, `dirs`, `ureq` | Argument validation, private discovery-state checks, authenticated loopback RPC, absolute desktop-local path conversion, JSON/JSONL/table rendering, and stable exit codes. |
 | `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2, `hyper`, `tokio`, `getrandom`, `subtle` | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 13 IPC handlers, the opt-in CLI bridge, and live `stratum://session-updated` emission. |
 
-## SQLite WAL Schema (v13) and Query Engine
+## SQLite WAL Schema (v14) and Query Engine
 
 `stratum-core` stores the index in a single bundled SQLite 3.55.0 file. The migration test asserts that the SQLite runtime matches the bundled headers and is at least 3.54.0. Connections are configured with:
 
@@ -64,7 +64,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `masking` | Which revisions of the masking rules this index was opened with (`revision`). When the rules cover more, all local logs are reread once, whatever the schema version. Rows whose log no longer exists keep their old text. |
 | `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
 
-### In-Place Migrations (v0 to v13)
+### In-Place Migrations (v0 to v14)
 
 `Store::open` upgrades existing databases inside an `IMMEDIATE` transaction without re-scanning unaffected logs:
 
@@ -81,6 +81,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 11. **v10 -> v11**: Rereads the Codex logs once, to find failed commands and aborted turns that were not recorded before. Sessions whose log files no longer exist stay as they are.
 12. **v11 -> v12**: Adds `printed`, the session IDs that a session with launches printed later, and rereads the logs of those sessions once. Sessions whose log files no longer exist stay as they are.
 13. **v12 -> v13**: Lets `rollout_path` ignore the `.zst` ending of a compressed Codex log, so that a printed path still finds it, and rereads the Codex logs once for the commands that scripts run. Sessions whose log files no longer exist stay as they are.
+14. **v13 -> v14**: Rereads the logs of sessions that mention the shared launcher of agent-harness once. The tables do not change.
 
 Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, and keeps its launch data.
 
@@ -159,6 +160,8 @@ Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headles
    Commands that only print help or a version are ignored. Session flags follow each CLI: `-s` names a session for `opencode run` but selects a sandbox for `codex exec`. For `grok`, `-s` names a new session.
 
    A launch can also be **wrapped**: passed as arguments to another command (`dispatch reviewer codex exec ...`), or made by a shell script that a transcript wrote with a here-document or a file-writing tool. A script may call one other script. Script files are never opened.
+
+   The shared launcher of agent-harness counts as a wrapped launch too: `record_dispatch_grant.py` with `--cli codex` or `--cli grok` and `--launch`, in a command or a script, and its shell function `dispatch_worker ACTOR codex|grok BINARY ...`. A dry run, or a CLI that only a variable names, does not count. When a run ends, the launcher prints `child-session: {"harness": ..., "session_id": ..., "cwd": ...}`. This ID is used like any other printed ID, but takes precedence over other labels in the same output. In the output of a script call it also shows which harness that call starts, if nothing else does. Output with the reports of several children is not used this way, and a launch that names its harness ignores a report about another one.
 3. **Output Capture & Resolution (`stratum-core/src/lineage.rs`)**: Tool results for recorded invocations are scanned for `agent_id`, `session_id`/`thread_id`, and `rollout-*.jsonl` paths, which also match the log once it is compressed. Resolution runs bidirectionally on every commit batch in strict priority order:
    - **Exact match (`confidence = 1.0`)**: Captured ID or normalized path matches `native_id`, `source_path`, or `rollout_path` of a local session in the target harness. An ID that the command only printed cannot link a session that started more than 5 seconds before the call. A command that resumes a session (`codex exec resume`, `claude --resume`) can link an older one.
    - **Claude `fork-context-ref` (`confidence = 1.0`)**: Unique child session matching `parent_id` and the spawning `Agent`/`Task` message UUID.

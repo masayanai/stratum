@@ -64,7 +64,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
 }
 
 #[test]
-fn every_layout_of_versions_4_to_13_reaches_the_same_schema() -> Result<()> {
+fn every_layout_of_versions_4_to_14_reaches_the_same_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(Store::open(&fresh)?);
@@ -73,7 +73,7 @@ fn every_layout_of_versions_4_to_13_reaches_the_same_schema() -> Result<()> {
     let version = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     };
-    assert_eq!(version(&fresh)?, 13);
+    assert_eq!(version(&fresh)?, 14);
 
     for (name, steps, number) in [
         ("v4", &[][..], 4),
@@ -93,7 +93,7 @@ fn every_layout_of_versions_4_to_13_reaches_the_same_schema() -> Result<()> {
         for _ in 0..2 {
             let store = Store::open(&path)?;
             let db = Connection::open(&path)?;
-            assert_eq!(version(&db)?, 13, "{name}");
+            assert_eq!(version(&db)?, 14, "{name}");
             assert_eq!(schema(&db)?, expected, "{name}");
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;
@@ -230,6 +230,58 @@ fn version_13_rereads_codex_logs_once_and_finds_compressed_ones_by_their_old_pat
                 ("C:/logs/rollout-b.jsonl".into(), codex),
             ]
         );
+        db.execute_batch("UPDATE sources SET modified_ns=7,file_id=8;")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn version_14_rereads_only_the_logs_that_mention_the_shared_launcher() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v13.db");
+    drop(Store::open(&path)?);
+    let db = Connection::open(&path)?;
+    for (pk, (name, preview, payload)) in [
+        ("a-call", "dispatch_worker worker-reviewer grok", "{}"),
+        (
+            "b-script",
+            "clipped",
+            "python3 record_dispatch_grant.py --cli grok",
+        ),
+        ("c-output", "child-session: {", "{}"),
+        // A variable holds the path of the launcher.
+        (
+            "d-variable",
+            "clipped",
+            "python3 $LAUNCH --cli=codex --argv-json x",
+        ),
+        ("e-plain", "a child session", "dispatch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = format!("/logs/{name}");
+        let summary = SessionSummary::new(HarnessKind::ClaudeCode, name, &log);
+        db.execute(
+            "INSERT INTO sessions(id,summary) VALUES(?,?)",
+            params![summary.id, serde_json::to_string(&summary)?],
+        )?;
+        db.execute(
+            "INSERT INTO events VALUES(?,?,0,?)",
+            params![pk, summary.id, preview],
+        )?;
+        db.execute("INSERT INTO payloads VALUES(?,?)", params![pk, payload])?;
+        db.execute("INSERT INTO sources VALUES(?,7,1,8,1)", [log])?;
+    }
+    db.execute_batch("PRAGMA user_version = 13;")?;
+    // The second open must not reread anything again.
+    for expected in [[-1, -1, -1, -1, 7], [7; 5]] {
+        drop(Store::open(&path)?);
+        let mut stmt = db.prepare("SELECT modified_ns FROM sources ORDER BY path")?;
+        let stamps: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(stamps, expected);
         db.execute_batch("UPDATE sources SET modified_ns=7,file_id=8;")?;
     }
     Ok(())

@@ -18,9 +18,46 @@ static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"((?:[a-zA-Z]:)?[\\/][^\s"']*[\\/]rollout-[^\s"']+\.jsonl)"#).unwrap()
 });
 
+// The line that the shared launcher of agent-harness prints when a run ends. Output
+// that is JSON itself has escaped quotes.
+static CHILD_SESSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\bchild-session: \{\\*"harness\\*": \\*"([a-z-]+)\\*", \\*"session_id\\*": \\*"([0-9A-Za-z-]+)\\*"[,}]"#,
+    )
+    .unwrap()
+});
+
+/// What an output says about sessions.
+enum Report<'a> {
+    /// The launcher reports one child, with this harness and ID.
+    One(&'a str, &'a str),
+    /// The launcher reports several children. None of them belongs to a certain call.
+    Several,
+    None,
+}
+
+fn report(output: &str) -> Report<'_> {
+    let mut children = CHILD_SESSION
+        .captures_iter(output)
+        .map(|found| found.extract())
+        .map(|(_, [harness, id])| (harness, id))
+        .filter(|(_, id)| is_uuid(id));
+    match children.next() {
+        None => Report::None,
+        Some(first) if children.all(|child| child == first) => Report::One(first.0, first.1),
+        Some(_) => Report::Several,
+    }
+}
+
 /// The only session that a result names with a label such as `session_id:`. A
-/// result with several IDs is a list of sessions, not the report of a child.
+/// result with several IDs is a list of sessions, not the report of a child. What
+/// the launcher reports counts before any other label, such as one in a child's answer.
 fn printed_session(output: &str) -> Option<String> {
+    match report(output) {
+        Report::One(_, id) => return Some(id.to_owned()),
+        Report::Several => return None,
+        Report::None => {}
+    }
     let mut ids = SESSION_ID
         .captures_iter(output)
         .map(|found| found[1].trim_end_matches(['.', ':']).to_owned())
@@ -130,12 +167,27 @@ pub(crate) fn record(
         } if !call_id.is_empty() => {
             let out = payload.output.as_deref().unwrap_or(output_preview);
             record_printed(tx, s, e.index, out)?;
-            let Some(native) = tx
-                .prepare_cached("SELECT native FROM invocations WHERE parent_id=? AND call_id=?")?
-                .query_row(params![s.id, call_id], |r| r.get::<_, bool>(0))
+            let Some((native, wrapped, target)) = tx
+                .prepare_cached(
+                    "SELECT native,wrapped,target FROM invocations WHERE parent_id=? AND call_id=?",
+                )?
+                .query_row(params![s.id, call_id], |r| {
+                    Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get::<_, String>(2)?))
+                })
                 .optional()?
             else {
                 return Ok(false);
+            };
+            // A command that names its harness can show the report of another one's child.
+            let reported = match report(out) {
+                Report::One(cli, id) if !native => {
+                    let fits = match wrapped {
+                        true => wrappers::record_report(tx, &s.id, call_id, cli)?,
+                        false => cli == target,
+                    };
+                    fits.then(|| id.to_owned())
+                }
+                _ => None,
             };
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
@@ -151,7 +203,9 @@ pub(crate) fn record(
                 if failed {
                     return None;
                 }
-                let id = SESSION_ID.captures(out).map(|c| c[1].to_owned());
+                // The label inside a report that does not count says nothing either.
+                let rest = CHILD_SESSION.replace_all(out, "");
+                let id = reported.or_else(|| SESSION_ID.captures(&rest).map(|c| c[1].to_owned()));
                 id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
             });
             // Claude and Grok report the ID of every child they start. An error
