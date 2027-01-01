@@ -35,7 +35,7 @@ export function createMockApi({ now = Date.now(), live = true } = {}): StratumAp
   let timer: ReturnType<typeof setInterval> | undefined;
 
   return {
-    discoverAndSync: () => reply({ scanned: sessions.size, updated: 0, skipped: sessions.size, errors: [] }),
+    discoverAndSync: () => reply({ scanned: sessions.size, updated: 0, skipped: sessions.size, too_large: 0, errors: [] }),
 
     listSessions: async (filter) => {
       const all = select(sessions, filter);

@@ -14,7 +14,7 @@ stratum/
 │   ├── stratum-types/      # 共有軌跡モデル、各種トレイト（IPC、分析、取り込み）、パス正規化、シェル起動検出
 │   ├── stratum-adapters/   # 6 ハーネスのアダプタ、Hugging Face データセット入出力、機密情報伏字化
 │   ├── stratum-analytics/  # 純 Rust 製の認知フェーズ分類、異常検出、MinHash/TF-IDF 類似度、PAM クラスタリング、要約生成
-│   ├── stratum-core/       # SQLite WAL v12 ストア、トライグラム FTS5 検索、有界並列同期、ライブ監視、系譜解決
+│   ├── stratum-core/       # SQLite WAL v13 ストア、トライグラム FTS5 検索、有界並列同期、ライブ監視、系譜解決
 │   └── stratum-cli/        # 認証付きループバック RPC クライアント、JSON、JSONL、表形式の出力
 ├── src-tauri/              # Tauri v2 デスクトップバイナリ（13 個の非同期 IPC コマンド、CLI ブリッジ、ウィンドウおよびイベント制御）
 ├── ui/                     # React 19、TypeScript、Vite、@tanstack/react-virtual によるフロントエンド
@@ -28,11 +28,11 @@ stratum/
 | `stratum-types` | `serde`、`serde_json`、`anyhow`、`shell-words` | 通信用の共有型（`SessionSummary`、`TrajectoryEvent`、`LineageEdge`、`SessionFilter`、`SessionProfile`）、`HarnessAdapter` と `Analytics` トレイト、OS 横断のパス関数（`home_dir`、`project_key`、`normalize_cwd`）、非実行型の `SpawnHint::from_shell`。 |
 | `stratum-adapters` | `stratum-types`、`rusqlite`、`parquet`、`parquet-format-safe`、`zstd`、`flate2`、`regex`、`time`、`sha2`、`tempfile`、`libc`（Unix）、`windows-sys`（Windows） | 7 種のローカルハーネスに対する自動検出と解析、上限付き Hugging Face インポート、非公開一時ファイルを使う原子的エクスポート、`include_bytes!` によるサンプル同梱、v2 インポート識別子、索引化前およびエクスポート前の機密情報伏字化。 |
 | `stratum-analytics` | `stratum-types`（標準ライブラリのみ） | 7 段階の認知フェーズ分類、5 種類の行動異常検出、64 置換 MinHash と疎 TF-IDF コサイン類似度、メドイドクラスタリング、英語の要約文および音声読み上げ用テキストの生成。 |
-| `stratum-core` | `stratum-types`、`stratum-adapters`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`libc`（Unix）、`winapi-util` と `windows-sys`（Windows） | スキーマ v12 への移行と旧 Hugging Face データのクリーンアップ、非公開索引と単一インスタンスロック、トライグラム FTS5 索引と短い語のフォールバック、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
+| `stratum-core` | `stratum-types`、`stratum-adapters`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`libc`（Unix）、`winapi-util` と `windows-sys`（Windows） | スキーマ v13 への移行と旧 Hugging Face データのクリーンアップ、非公開索引と単一インスタンスロック、トライグラム FTS5 索引と短い語のフォールバック、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
 | `stratum-cli` | `stratum-types`、`clap`、`serde`、`serde_json`、`dirs`、`ureq` | 引数検証、非公開検出状態の確認、認証付きループバック RPC、デスクトップ側ローカル絶対パスへの変換、JSON、JSONL、表形式の出力、安定した終了コード。 |
 | `src-tauri`（`stratum`） | 上記 4 ライブラリクレート、`tauri` v2、`hyper`、`tokio`、`getrandom`、`subtle` | デスクトップアプリの起動処理、`AppState`（直列化した書き込み接続 `Arc<Mutex<Store>>` とリクエストごとの読み取り接続）、13 個の IPC ハンドラ、明示的に有効化する CLI ブリッジ、`stratum://session-updated` イベントの送出。 |
 
-## SQLite WAL スキーマ v12 とクエリエンジン
+## SQLite WAL スキーマ v13 とクエリエンジン
 
 `stratum-core` は同梱 SQLite 3.55.0 を用いて単一ファイルへ索引を格納する。移行テストでは実行時 SQLite が同梱ヘッダと一致することと、3.54.0 以降であることを検査する。接続設定では以下の PRAGMA を有効にする。
 
@@ -49,12 +49,12 @@ stratum/
 
 ### テーブルとビューの構成
 
-スキーマ v12 を構成するテーブルとビューは次の通りである。
+スキーマ v13 を構成するテーブルとビューは次の通りである。
 
 | オブジェクト | 役割 |
 | --- | --- |
 | `sources` | ファイルカーソル（`path`、`modified_ns`、`size`、`file_id`、`next_offset`）。Unix の inode または Windows のファイルインデックス（`winapi-util`）でファイルのローテーションや差し替えを識別する。`.db` ファイルでは `.db` と `.db-wal` の新しい方の更新時刻を保持する。 |
-| `sessions` | 正規化済み JSON の `summary` に加え、仮想生成列（`source_path`、`started_at_ms`、`harness`、`status`、`parent_id`、`source_kind`、`dataset_name`、`model`、`directory`、`project_path`、`cwd`、`duration_ms`、`step_count`、`error_count`、`subagent_count`、`title`、`source_slashes`、`rollout_path`）とカバリングインデックス（`by_time`、`by_project`、`by_cohort`、`by_rollout` 等）を持つ。 |
+| `sessions` | 正規化済み JSON の `summary` に加え、仮想生成列（`source_path`、`started_at_ms`、`harness`、`status`、`parent_id`、`source_kind`、`dataset_name`、`model`、`directory`、`project_path`、`cwd`、`duration_ms`、`step_count`、`error_count`、`subagent_count`、`title`、`source_slashes`、`plain_source`、`rollout_path`）とカバリングインデックス（`by_time`、`by_project`、`by_cohort`、`by_rollout` 等）を持つ。 |
 | `events` | 各テキスト項目を最大 `PREVIEW_BYTES = 4096` UTF-8 バイトに制限したイベントのプレビュー JSON を `(session_id, event_index)` で保持する。 |
 | `payloads` | 完全な `EventFullPayload`（`output`、`diff`、`arguments`、`raw`）を `events(pk) ON DELETE CASCADE` で保持し、`get_event_full_payload` 呼び出し時のみ読み込む。 |
 | `edges` | アダプタが明示的に出力した系譜エッジを `(owner, parent_id, child_id)` で保持する。子セッションが親セッションより先に検出された場合でもリンクを失わない。 |
@@ -68,7 +68,7 @@ stratum/
 | `masking` | この索引を開いた伏字化規則の版（`revision`）。規則の対象が広がると、スキーマのバージョンに関係なく、すべてのローカルログを一度だけ読み直す。元のログが既に存在しない行は、以前の内容のまま残る。 |
 | `hf_redactions` | スキーマ v6 のクリーンアップ待ち行列（`session_pk`、`old_id`、`new_id`）。事前検査ですべての移行先を予約する。未処理行がある間は読み取りを待たせ、伏字化したセッションのコミットが完了した行だけを削除する。 |
 
-### スキーマのインプレース移行（v0 から v12）
+### スキーマのインプレース移行（v0 から v13）
 
 `Store::open` は起動時に `IMMEDIATE` トランザクション内で古い索引を順次移行し、影響を受けないログの再解析を省く。
 
@@ -84,6 +84,7 @@ stratum/
 10. **v9 から v10**：トークン使用量をメッセージごとに一度だけ数えるようになったため、Claude Code のログを一度だけ読み直す。ログファイルが既に存在しないセッションは以前の合計を保持する。
 11. **v10 から v11**：これまで記録していなかったコマンドの失敗とターンの中断を検出するため、Codex のログを一度だけ読み直す。ログファイルが既に存在しないセッションは変更しない。
 12. **v11 から v12**：起動を行ったセッションが後から出力したセッション ID を保持する `printed` を追加し、該当するセッションのログを一度だけ読み直す。ログファイルが既に存在しないセッションは変更しない。
+13. **v12 から v13**：表示されたパスから圧縮後の Codex ログも見つけられるように `rollout_path` が末尾の `.zst` を無視するようにし、スクリプトが実行したコマンドを記録するため Codex のログを一度だけ読み直す。ログファイルが既に存在しないセッションは変更しない。
 
 このフォークの以前のビルドは、現在の v7 と v8 にあたる変更に 5 と 6 の番号を使っていた。そのため v5 以降の各ステップは、バージョン番号だけでなく、そのステップの結果が索引に既に存在するかどうかも確認する。以前のビルドの索引にはトライグラム検索と Hugging Face のクリーンアップを適用し、起動データはそのまま残す。
 
@@ -115,6 +116,7 @@ stratum/
 
 - **計画単位の分割**：1 チャンクあたり最大 `MAX_FILES = 64` ファイルを処理する。ファイル属性の取得は SQLite ロック外で行い、短時間のロックで `sources` のカーソルと比較して `Plan` を構築する。
 - **並列解析**：未読バイト合計が `MAX_INPUT_BYTES = 16 MiB` 以下の通常ファイル群を、最大 `MAX_WORKERS = 8` 本（論理 CPU 数を上限とする）のスコープ付きスレッドで SQLite ロック外にて並列解析する。
+- **サイズの上限**：展開後のサイズが上限を超える圧縮済みの Codex ログは読み飛ばし、`errors` に記録して `too_large` に数える。ほかのファイルの同期は続ける。カーソルを保存しないため、全体同期のたびに数え直す。
 - **圧縮ファイルと巨大ファイルの隔離**：`.zstd`、`.zst`、`.gz` の圧縮ログと 16 MiB を超えるファイルは 1 ファイル単独のウェーブとして処理し、コミット完了後に次のファイルを解析する。展開後の巨大ペイロードがメモリ上に滞留することを防ぐ。
 - **短時間トランザクション**：書き込みトランザクションは `MAX_EVENTS = 5000` 件または `WRITE_BUDGET = 30 ms` で区切り、読み取り接続と監視スレッドの待機時間を抑える。各ファイルとカーソルは原子的単位でコミットする。解析からコミットまでにファイルが変化した場合はトランザクションをロールバックし、変化したファイルを次回同期へ回して残りのファイルを再実行する。
 - **追記型 JSONL カーソル**：`Codex`、`ClaudeCode`、`Pi` は `supports_append()` を有効にする。`read_complete_lines` は改行文字 `\n` で終端した完全な行までしかバイトオフセットを進めず、書き込み途中のマルチバイト末尾を次回同期へ残す。追記時は `restore_context` が直前の `turn_index` と未解決のツール名を索引から復元する。Claude Code と Codex のアダプタだけは、既に数えた使用量と、失敗したコマンドの未完了の呼び出しを確認するため、ファイルの前半も読み直す。
@@ -142,7 +144,7 @@ Hugging Face、Pi、DSH のタイムスタンプメタデータは、`-8_640_000
 
 `watch_sessions` は専用の `stratum-watch` スレッド上で `notify` v8 の再帰監視を実行する。
 
-- `.db-wal` への変更通知は対応する `.db` パスへ読み替える。
+- `.db-wal` への変更通知は対応する `.db` パスへ、`.jsonl` ログの削除通知はそれを置き換える `.jsonl.zst` ファイルへ読み替える。
 - 書き込みが連続する場面では 150 ms 単位で変更通知をまとめ、書き込み完了を待たずに増分反映する。
 - 2 秒間隔の定期プローブでは、監視対象ディレクトリの識別子（Unix は `(dev, ino)`、Windows は `(volume_serial, file_index)`）を検査して後から作成または置換されたルートへ再接続する。さらに直近 64 件の `sources` についてファイルサイズおよび `.db-wal` 更新時刻を照合し、macOS の FSEvents で通知が遅延する追記も拾い上げる。
 - 変化を検知したパスは `adapter.discover()` で許可対象であることを再確認してから同期し、更新されたセッション ID ごとに `stratum://session-updated` を送出する。
@@ -163,7 +165,7 @@ Stratum はシェルコマンドを一切実行せず、コマンド文字列と
    ヘルプやバージョンを表示するだけのコマンドは無視する。セッション指定のフラグは CLI ごとに解釈する。`-s` は `opencode run` ではセッション ID だが、`codex exec` ではサンドボックスの指定である。
 
    **ラッパー経由の起動**も検出する。別のコマンドに引数として渡された起動（`dispatch reviewer codex exec ...`）と、軌跡がヒアドキュメントまたはファイル書き込みツールで作成したシェルスクリプトによる起動が対象である。スクリプトから別のスクリプトへの呼び出しは 1 段まで辿る。スクリプトファイル自体は開かない。
-3. **出力からの識別子抽出と双方向解決**（`stratum-core/src/lineage.rs`）：記録済み呼び出しのツール結果から `agent_id`、`session_id`、`thread_id`、`rollout-*.jsonl` パスを抽出する。すべてのコミットバッチで親子双方向の再解決を次の優先順で実行する。
+3. **出力からの識別子抽出と双方向解決**（`stratum-core/src/lineage.rs`）：記録済み呼び出しのツール結果から `agent_id`、`session_id`、`thread_id`、`rollout-*.jsonl` パスを抽出する。このパスは、ログが圧縮された後も一致する。すべてのコミットバッチで親子双方向の再解決を次の優先順で実行する。
    - **完全一致（一致度 `1.0`）**：抽出した識別子または正規化パスが、対象ハーネスのローカルセッションの `native_id`、`source_path`、`rollout_path` のいずれかに一致する。出力に表示されただけの識別子は、呼び出しの 5 秒より前に開始したセッションには結び付けない。セッションを再開するコマンド（`codex exec resume`、`claude --resume`）は対象外とする。
    - **Claude Code の `fork-context-ref`（一致度 `1.0`）**：親セッション ID と起動元 `Agent` または `Task` メッセージ UUID に一意に一致する子セッションを結ぶ。
    - **時間窓と作業ディレクトリによる推定（モデル一致時は `0.95`、それ以外は `0.75`）**：対象ハーネスのローカルルートセッション（`parent_id IS NULL`）のうち、正規化済み `cwd` が一致し、`started_at_ms` が `[start - 5s, end + 30s]` に収まる候補を選ぶ。最高スコアの候補が複数ある場合は曖昧として採用しない。起動の結果がエラーの場合は、その実行中（`[start, end]`）に開始した子だけを候補とする。後述のラッパー経由の起動も同様である。

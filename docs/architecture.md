@@ -12,7 +12,7 @@ stratum/
 │   ├── stratum-types/      # Shared trajectory model, IPC/analytics/ingest traits, path normalization, shell spawn parser
 │   ├── stratum-adapters/   # 7 local harness adapters, Hugging Face dataset import/export, secret redaction
 │   ├── stratum-analytics/  # Pure-Rust phases, anomalies, MinHash/TF-IDF similarity, PAM clustering, narrative digests
-│   ├── stratum-core/       # SQLite WAL v12 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
+│   ├── stratum-core/       # SQLite WAL v13 store, trigram FTS5 search, bounded parallel sync, live watcher, lineage resolver
 │   └── stratum-cli/        # Authenticated loopback RPC client with JSON/JSONL/table output
 ├── src-tauri/              # Tauri v2 desktop binary (13 async IPC commands, CLI bridge, window & event wiring)
 ├── ui/                     # React 19 + TypeScript + Vite frontend with @tanstack/react-virtual
@@ -26,11 +26,11 @@ stratum/
 | `stratum-types` | `serde`, `serde_json`, `anyhow`, `shell-words` | Canonical wire structs (`SessionSummary`, `TrajectoryEvent`, `LineageEdge`, `SessionFilter`, `SessionProfile`), `HarnessAdapter` and `Analytics` traits, cross-platform `home_dir`/`project_key`/`normalize_cwd`, and non-executing `SpawnHint::from_shell`. |
 | `stratum-adapters` | `stratum-types`, `rusqlite`, `parquet`, `parquet-format-safe`, `zstd`, `flate2`, `regex`, `time`, `sha2`, `tempfile`, `libc` (Unix), `windows-sys` (Windows) | Auto-discovery and parsing for 7 local harnesses, bounded HF dataset import, private atomic export, bundled SWE sample (`include_bytes!`), v2 import identities, and pre-index/pre-export secret redaction. |
 | `stratum-analytics` | `stratum-types` (pure `std`) | 7-phase cognitive classifier, 5 behavioral anomaly detectors, 64-permutation MinHash + sparse TF-IDF cosine engine, medoid clustering, and English digest/TTS generator. |
-| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v12 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
+| `stratum-core` | `stratum-types`, `stratum-adapters`, `stratum-analytics`, `rusqlite` (bundled), `notify`, `regex`, `libc` (Unix), `winapi-util`/`windows-sys` (Windows) | Schema v13 migrations and legacy HF cleanup, private index files and instance locking, trigram FTS5 indexing with short-term fallback, bounded-memory parallel ingestion, OpenCode incremental DB sync, live filesystem watcher, lineage resolution, precomputed profile backfill, and query execution. |
 | `stratum-cli` | `stratum-types`, `clap`, `serde`, `serde_json`, `dirs`, `ureq` | Argument validation, private discovery-state checks, authenticated loopback RPC, absolute desktop-local path conversion, JSON/JSONL/table rendering, and stable exit codes. |
 | `src-tauri` (`stratum`) | All 4 library crates, `tauri` v2, `hyper`, `tokio`, `getrandom`, `subtle` | Desktop lifecycle, `AppState` (one serialized writer `Arc<Mutex<Store>>` + per-request `Store::open_reader`), 13 IPC handlers, the opt-in CLI bridge, and live `stratum://session-updated` emission. |
 
-## SQLite WAL Schema (v12) and Query Engine
+## SQLite WAL Schema (v13) and Query Engine
 
 `stratum-core` stores the index in a single bundled SQLite 3.55.0 file. The migration test asserts that the SQLite runtime matches the bundled headers and is at least 3.54.0. Connections are configured with:
 
@@ -50,7 +50,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | Object | Purpose |
 | --- | --- |
 | `sources` | File cursor table (`path`, `modified_ns`, `size`, `file_id`, `next_offset`). Uses Unix inode or Windows file index (`winapi-util`) to detect rotations and replacements. For `.db` sources, tracks `max(mtime(.db), mtime(.db-wal))`. |
-| `sessions` | Stores canonical JSON `summary` plus virtual generated columns (`source_path`, `started_at_ms`, `harness`, `status`, `parent_id`, `source_kind`, `dataset_name`, `model`, `directory`, `project_path`, `cwd`, `duration_ms`, `step_count`, `error_count`, `subagent_count`, `title`, `source_slashes`, `rollout_path`) and covering indexes (`by_time`, `by_project`, `by_cohort`, `by_rollout`, etc.). |
+| `sessions` | Stores canonical JSON `summary` plus virtual generated columns (`source_path`, `started_at_ms`, `harness`, `status`, `parent_id`, `source_kind`, `dataset_name`, `model`, `directory`, `project_path`, `cwd`, `duration_ms`, `step_count`, `error_count`, `subagent_count`, `title`, `source_slashes`, `plain_source`, `rollout_path`) and covering indexes (`by_time`, `by_project`, `by_cohort`, `by_rollout`, etc.). |
 | `events` | Ordered bounded previews (`PREVIEW_BYTES = 4096` UTF-8 bytes per text field) keyed by `(session_id, event_index)`. |
 | `payloads` | Lazy full `EventFullPayload` rows (`output`, `diff`, `arguments`, `raw`) referenced via `events(pk) ON DELETE CASCADE`, fetched on demand by `get_event_full_payload`. |
 | `edges` | Explicit native/fork lineage edges keyed by `(owner, parent_id, child_id)` so child logs can record links before their parent arrives. |
@@ -64,7 +64,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `masking` | Which revisions of the masking rules this index was opened with (`revision`). When the rules cover more, all local logs are reread once, whatever the schema version. Rows whose log no longer exists keep their old text. |
 | `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
 
-### In-Place Migrations (v0 to v12)
+### In-Place Migrations (v0 to v13)
 
 `Store::open` upgrades existing databases inside an `IMMEDIATE` transaction without re-scanning unaffected logs:
 
@@ -80,6 +80,7 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 10. **v9 -> v10**: Rereads the Claude Code logs once, because token usage is now counted once per message. Sessions whose log files no longer exist keep their old totals.
 11. **v10 -> v11**: Rereads the Codex logs once, to find failed commands and aborted turns that were not recorded before. Sessions whose log files no longer exist stay as they are.
 12. **v11 -> v12**: Adds `printed`, the session IDs that a session with launches printed later, and rereads the logs of those sessions once. Sessions whose log files no longer exist stay as they are.
+13. **v12 -> v13**: Lets `rollout_path` ignore the `.zst` ending of a compressed Codex log, so that a printed path still finds it, and rereads the Codex logs once for the commands that scripts run. Sessions whose log files no longer exist stay as they are.
 
 Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, and keeps its launch data.
 
@@ -109,6 +110,7 @@ Session list, project, and cohort text filters search both event bodies and sess
 
 - **Planning chunks**: Up to `MAX_FILES = 64` paths per chunk; file stamps are read outside the SQLite lock, then compared against `sources` under a brief lock to build self-contained `Plan` items.
 - **Parallel parsing**: Up to `MAX_WORKERS = 8` scoped worker threads (bounded by `available_parallelism`) parse groups of up to `MAX_INPUT_BYTES = 16 MiB` of unread bytes outside the database lock.
+- **Size limits**: A compressed Codex log that decodes to more than its limit is skipped, listed in `errors` and counted in `too_large`. The sync goes on with the other files. It has no cursor, so every full sync counts it again.
 - **Isolated heavy waves**: Compressed logs (`.zstd`, `.zst`, `.gz`) and files exceeding 16 MiB run in single-file waves and commit before the next file is parsed, preventing decompressed multi-megabyte payloads from piling up in memory.
 - **Short write transactions**: Commits batch up to `MAX_EVENTS = 5000` events or `WRITE_BUDGET = 30 ms` per transaction so UI readers and the live watcher are never starved. Each file and its cursor commit atomically; if a source file changes between parse and commit, the transaction rolls back, discards the stale file for the next sync, and retries surviving files cleanly.
 - **Append-only JSONL cursors**: `Codex`, `ClaudeCode`, and `Pi` opt into `supports_append()`. `read_complete_lines` advances `next_offset` only past complete newline-terminated lines, preserving torn UTF-8 tails for the next pass. On append, `restore_context` recovers `turn_index` and pending tool names from SQLite. Only the Claude Code and Codex adapters read the earlier part of the file again, to find usage that was already counted and failed commands whose calls are still open.
@@ -136,7 +138,7 @@ For `opencode.db`, `OpenCodeAdapter` supplies a `DatabaseReader` instead of a by
 
 `watch_sessions` runs a `notify` v8 recursive watcher on a dedicated `stratum-watch` thread covering all adapter roots:
 
-- Maps `.db-wal` change events to their companion `.db` path.
+- Maps `.db-wal` change events to their companion `.db` path, and the removal of a `.jsonl` log to the `.jsonl.zst` file that replaces it.
 - Batches bursts with a 150 ms window without waiting for an active writer to go idle.
 - Every 2 seconds, probes root directory identity (`(dev, ino)` on Unix, `(volume_serial, file_index)` on Windows) to attach late-created or replaced directories, and checks the 64 most recently modified `sources` for file size or `.db-wal` mtime changes (catching deferred macOS FSEvents notifications).
 - Validates every changed path back through `adapter.discover()` before syncing, then emits `stratum://session-updated` for each updated session ID.
@@ -157,7 +159,7 @@ Stratum tracks three `Relation` types (`native_subagent`, `cross_harness_headles
    Commands that only print help or a version are ignored. Session flags follow each CLI: `-s` names a session for `opencode run` but selects a sandbox for `codex exec`. For `grok`, `-s` names a new session.
 
    A launch can also be **wrapped**: passed as arguments to another command (`dispatch reviewer codex exec ...`), or made by a shell script that a transcript wrote with a here-document or a file-writing tool. A script may call one other script. Script files are never opened.
-3. **Output Capture & Resolution (`stratum-core/src/lineage.rs`)**: Tool results for recorded invocations are scanned for `agent_id`, `session_id`/`thread_id`, and `rollout-*.jsonl` paths. Resolution runs bidirectionally on every commit batch in strict priority order:
+3. **Output Capture & Resolution (`stratum-core/src/lineage.rs`)**: Tool results for recorded invocations are scanned for `agent_id`, `session_id`/`thread_id`, and `rollout-*.jsonl` paths, which also match the log once it is compressed. Resolution runs bidirectionally on every commit batch in strict priority order:
    - **Exact match (`confidence = 1.0`)**: Captured ID or normalized path matches `native_id`, `source_path`, or `rollout_path` of a local session in the target harness. An ID that the command only printed cannot link a session that started more than 5 seconds before the call. A command that resumes a session (`codex exec resume`, `claude --resume`) can link an older one.
    - **Claude `fork-context-ref` (`confidence = 1.0`)**: Unique child session matching `parent_id` and the spawning `Agent`/`Task` message UUID.
    - **Heuristic match (`0.95` with matching model, `0.75` without)**: Local root session (`parent_id IS NULL`) of the target harness with identical normalized `cwd` and `started_at_ms` within `[start - 5s, end + 30s]`. Tied top scores are treated as ambiguous and left unresolved. If the result of the launch is an error, the child must have started while it ran, `[start, end]`. The same applies to the wrapped launches below.

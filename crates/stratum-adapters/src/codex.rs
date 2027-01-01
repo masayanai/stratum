@@ -1,5 +1,11 @@
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use regex::Regex;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::LazyLock,
+};
+
+const COMPRESSED: &str = ".jsonl.zst";
 
 pub struct Codex(pub PathBuf);
 
@@ -16,16 +22,44 @@ impl HarnessAdapter for Codex {
         if !self.0.is_symlink() {
             for dir in ["sessions", "archived_sessions"] {
                 paths.extend(discover_logs(&self.0.join(dir), |path| {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+                    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("rollout-")
+                            && (n.ends_with(".jsonl") || n.ends_with(COMPRESSED))
+                    })
                 })?);
             }
         }
+        // Codex compresses old logs. While it replaces one, both files can exist, and
+        // the uncompressed one is complete.
+        let plain: HashSet<_> = paths
+            .iter()
+            .filter(|p| !is_compressed(p))
+            .cloned()
+            .collect();
+        paths.retain(|path| !is_compressed(path) || !plain.contains(&path.with_extension("")));
         Ok(paths)
     }
 
     fn parse(&self, path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<ParseBatch> {
+        self.read(path, offset, previous)
+            .map_err(compressed::name_limit)
+    }
+}
+
+fn is_compressed(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| path.ends_with(COMPRESSED))
+}
+
+fn open(path: &Path) -> Result<Box<dyn BufRead>> {
+    let file = open_log(path)?;
+    Ok(match is_compressed(path) {
+        true => Box::new(compressed::open(file)?),
+        false => Box::new(BufReader::new(file)),
+    })
+}
+
+impl Codex {
+    fn read(&self, path: &Path, offset: u64, previous: &[SessionSummary]) -> Result<ParseBatch> {
         // A forked subagent's log opens with a copy of its parent's history.
         let own = if previous
             .first()
@@ -36,7 +70,7 @@ impl HarnessAdapter for Codex {
             0
         };
         let mut commands = Commands::before(path, offset)?;
-        read_log(path, offset, u64::MAX, previous, |slot, mut row| {
+        let mut record = |slot: &mut Option<ParsedSession>, mut row: Value| {
             let inherited = row["ordinal"].as_u64().is_some_and(|n| n < own);
             let Some(kind) = string(&row["type"]) else {
                 return;
@@ -84,6 +118,9 @@ impl HarnessAdapter for Codex {
                         false => ts,
                     };
                     touch(&mut session.summary, ts);
+                    if commands.is_own(&kind, p) {
+                        own_command(session, ts, p, inherited);
+                    }
                     for failure in commands.note(&kind, p) {
                         push(session, ts, failure);
                     }
@@ -115,26 +152,41 @@ impl HarnessAdapter for Codex {
                 }
                 _ => {}
             }
+        };
+        if !is_compressed(path) {
+            return read_log(path, offset, u64::MAX, previous, record);
+        }
+        ensure!(offset == 0, "compressed logs restart at byte zero");
+        let mut session = None;
+        read_complete_lines(open(path)?, 0, u64::MAX, |_, line| {
+            // JSON can take up far more memory than its text. Leaving out one record
+            // could remove what the index knows from the uncompressed log.
+            ensure!(hf_dataset::fits_json_budget(line), TooLarge);
+            if let Ok(row) = serde_json::from_slice(line) {
+                record(&mut session, row);
+            }
+            Ok(())
+        })?;
+        Ok(ParseBatch {
+            sessions: session.into_iter().collect(),
+            // The cursor counts bytes of the file, and these were decoded ones.
+            next_offset: 0,
         })
     }
 }
 
 /// The first ordinal that belongs to a forked subagent itself, or zero.
 fn history_start(path: &Path) -> Result<u64> {
-    ensure!(
-        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
-        "unsafe session file"
-    );
     let mut line = Vec::new();
-    BufReader::new(File::open(path)?).read_until(b'\n', &mut line)?;
+    open(path)?.read_until(b'\n', &mut line)?;
     let row = serde_json::from_slice::<Value>(&line).unwrap_or_default();
     Ok(row["payload"]["subagent_history_start_ordinal"]
         .as_u64()
         .unwrap_or_default())
 }
 
-/// Tracks failed commands. The newer `exec` tool runs a script that can start several
-/// commands, and only their own records say how each one ended.
+/// Tracks commands. The newer `exec` tool runs a script that can start several of them,
+/// and only their own records say what they were and how each one ended.
 #[derive(Default)]
 struct Commands {
     /// Calls in the conversation that have no output yet, and those that have.
@@ -159,11 +211,7 @@ impl Commands {
         if offset == 0 {
             return Ok(commands);
         }
-        ensure!(
-            !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
-            "unsafe session file"
-        );
-        let mut input = BufReader::new(File::open(path)?).take(offset);
+        let mut input = open(path)?.take(offset);
         let mut line = Vec::new();
         while input.read_until(b'\n', &mut line)? > 0 {
             // Skip long messages without decoding them.
@@ -184,6 +232,17 @@ impl Commands {
         Ok(commands)
     }
 
+    /// Whether this record is a command that no call in the conversation stands for.
+    /// Nearly always, a script of the `exec` tool ran it.
+    fn is_own(&self, kind: &str, p: &Value) -> bool {
+        kind == "event_msg" && is_finished_command(p) && !self.is_call(&p["item"]["id"])
+    }
+
+    fn is_call(&self, id: &Value) -> bool {
+        id.as_str()
+            .is_some_and(|id| self.open.contains(id) || self.answered.contains(id))
+    }
+
     /// Returns the failures that no output in the conversation will report.
     fn note(&mut self, kind: &str, p: &Value) -> Vec<EventKind> {
         let name = p["type"].as_str().unwrap_or_default();
@@ -197,10 +256,7 @@ impl Commands {
             return std::mem::take(&mut self.failed).into_values().collect();
         }
         let item = &p["item"];
-        if name != "item_completed"
-            || item["type"] != "CommandExecution"
-            || item["status"] != "failed"
-        {
+        if !is_finished_command(p) || item["status"] != "failed" || !self.is_call(&item["id"]) {
             return vec![];
         }
         let id = item["id"].as_str().unwrap_or_default();
@@ -241,12 +297,128 @@ impl Commands {
     }
 }
 
+fn is_finished_command(p: &Value) -> bool {
+    p["type"] == "item_completed" && p["item"]["type"] == "CommandExecution"
+}
+
+fn is_shell(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    matches!(name, "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell")
+}
+
+/// Writes arguments as one command, so that masking sees an option together with its
+/// value. It reads a value in double quotes to the end. Other forms can come in pieces.
+fn command_line(argv: &[&str]) -> String {
+    fn quote(text: &str) -> String {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+=".contains(c);
+        if !text.is_empty() && text.chars().all(plain) {
+            return text.into();
+        }
+        let mut quoted = String::from('"');
+        for c in text.chars() {
+            if matches!(c, '"' | '\\' | '$' | '`') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted + "\""
+    }
+    let mut line = String::new();
+    for (i, word) in argv.iter().enumerate() {
+        // After `--token`, all of the word is the value.
+        let value = i > 0 && {
+            let pair = format!("{} x", quote(argv[i - 1]));
+            redact::text(&pair) != pair
+        };
+        line += if i > 0 { " " } else { "" };
+        line += &match word.split_once('=') {
+            // `--token="a b"`
+            Some((name, rest)) if !value && !name.is_empty() && quote(name) == name => {
+                format!("{name}={}", quote(rest))
+            }
+            _ => quote(word),
+        };
+    }
+    line
+}
+
+/// Whether an output names a session, as the one of a launched agent does.
+fn names_session(output: &str) -> bool {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:session|thread)[_ -]?id[\\"']*\s*[:=]\s*[\\"']*[0-9a-f]{8}-"#)
+            .unwrap()
+    });
+    LABEL.is_match(output)
+}
+
+/// Adds a command that a script ran, as a call with a result.
+fn own_command(session: &mut ParsedSession, ts: Option<i64>, p: &Value, inherited: bool) {
+    let item = &p["item"];
+    let id = &item["id"];
+    let argv: Vec<&str> = item["command"]
+        .as_array()
+        .map(|argv| argv.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let command = match argv[..] {
+        [shell, .., "-c" | "-lc" | "-Command", script] if is_shell(shell) => script.to_owned(),
+        _ => command_line(&argv),
+    };
+    let arguments = serde_json::json!({"cmd": command, "workdir": item["cwd"]});
+    let mut call = tool_call(id, &"exec_command".into(), &arguments);
+    // A declined command never ran.
+    if inherited || item["status"] == "declined" {
+        disown(&mut call);
+    }
+    let failed = item["status"] != "completed";
+    // The script normally returns the output too. Repeat it only for a command that may
+    // have started an agent, or that names a session, such as one that reads its log.
+    let found = ShellCommand::from_text(&command, None);
+    let starts = !found.launches.is_empty() || !found.scripts.is_empty();
+    let output = item["aggregated_output"].as_str().unwrap_or_default();
+    let output = match failed || starts || names_session(output) {
+        true => output,
+        false => "",
+    };
+    let result = util::tool_result(
+        id.as_str().unwrap_or_default().into(),
+        "exec_command".into(),
+        output,
+        failed,
+        exit_code(item),
+        None,
+    );
+    // The record is written when the command ends.
+    let began = session.summary.started_at_ms;
+    let start = p["started_at_ms"]
+        .as_i64()
+        .filter(|start| *start >= began && ts.is_some_and(|end| *start <= end));
+    let duration = start.zip(ts).map(|(start, end)| end - start);
+    util::push(session, call, start.or(ts), duration, None);
+    push(session, ts, result);
+}
+
+/// This call started nothing. In copied history, the log of the parent records it.
+fn disown(call: &mut EventKind) {
+    if let EventKind::ToolCall {
+        category,
+        spawn_hint,
+        ..
+    } = call
+    {
+        if matches!(category, ToolCategory::Subagent | ToolCategory::Shell) {
+            *category = ToolCategory::Other;
+            *spawn_hint = None;
+        }
+    }
+}
+
 fn exit_code(v: &Value) -> Option<i32> {
     v["exit_code"].as_i64().and_then(|n| n.try_into().ok())
 }
 
-// event_msg mirrors conversation items. Apart from failed commands and aborted turns,
-// only consume its lifecycle and usage metadata.
+// event_msg mirrors conversation items. Apart from commands and aborted turns, only
+// consume its lifecycle and usage metadata.
 fn state(s: &mut SessionSummary, p: &Value) {
     match p["type"].as_str() {
         Some("task_started" | "turn_started") => s.status = SessionStatus::Running,
@@ -356,17 +528,9 @@ fn response(
         }
         _ => return,
     };
-    if let EventKind::ToolCall {
-        category,
-        spawn_hint,
-        ..
-    } = &mut event
-    {
-        // The parent made this call, and its own log records what it started.
-        if inherited && matches!(category, ToolCategory::Subagent | ToolCategory::Shell) {
-            *category = ToolCategory::Other;
-            *spawn_hint = None;
-        }
+    // This tool runs a script, whose commands are calls of their own.
+    if inherited || p["type"] == "custom_tool_call" && p["name"] == "exec" {
+        disown(&mut event);
     }
     if session.summary.status == SessionStatus::Unknown
         || matches!(
@@ -436,7 +600,7 @@ fn failed_commands_count_once_even_across_appends() -> Result<()> {
             "event_msg",
             serde_json::json!({"type": "item_completed", "item": {
                 "type": "CommandExecution", "id": id, "status": status, "exit_code": code,
-                "command": ["bash", "-lc", "hidden"], "aggregated_output": "token=hidden"}}),
+                "command": ["bash", "-lc", "TOKEN=hidden make"], "aggregated_output": "token=hidden"}}),
         )
     };
     let call = |id: &str, name: &str| {
@@ -480,6 +644,7 @@ fn failed_commands_count_once_even_across_appends() -> Result<()> {
     ];
     let expected = [
         ("a", "exec_command", true, Some(2)),
+        ("b", "exec_command", false, Some(0)),
         ("c", "exec_command", true, None),
         ("script", "exec", false, None),
         ("d", "exec_command", true, Some(1)),
@@ -499,7 +664,8 @@ fn failed_commands_count_once_even_across_appends() -> Result<()> {
         let previous = [first.sessions[0].summary.clone()];
         let next = adapter.parse(&path, first.next_offset, &previous)?;
         assert_eq!(next.sessions[0].summary.error_count, 7, "{split}");
-        assert_eq!(next.sessions[0].summary.tool_call_count, 5, "{split}");
+        // Five calls in the conversation, and the commands a, b, c and g.
+        assert_eq!(next.sessions[0].summary.tool_call_count, 9, "{split}");
         let events = [&first.sessions[0].events[..], &next.sessions[0].events].concat();
         assert!(!format!("{events:?}").contains("hidden"));
         let results: Vec<_> = events
@@ -527,6 +693,215 @@ fn failed_commands_count_once_even_across_appends() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn commands_of_a_script_are_calls_with_their_own_times() -> Result<()> {
+    let row = |ordinal: u64, second: u32, kind: &str, payload: Value| {
+        let time = format!("2026-12-20T00:00:{second:02}Z");
+        serde_json::json!({"ordinal": ordinal, "timestamp": time, "type": kind, "payload": payload})
+            .to_string()
+            + "\n"
+    };
+    let item = |id: &str, command: Value| {
+        serde_json::json!({
+            "type": "item_completed", "started_at_ms": 1_797_724_805_000_i64,
+            "item": {"type": "CommandExecution", "id": id, "status": "completed", "exit_code": 0,
+                "command": command, "cwd": "/work/app", "aggregated_output": "what it printed"}})
+    };
+    let launch = "codex exec --sandbox read-only -";
+    let log = [
+        row(
+            0,
+            0,
+            "session_meta",
+            serde_json::json!({"id": "s", "subagent_history_start_ordinal": 2}),
+        ),
+        // History of the parent.
+        row(
+            1,
+            9,
+            "event_msg",
+            item("copied", serde_json::json!(["bash", "-lc", launch])),
+        ),
+        row(
+            2,
+            1,
+            "response_item",
+            serde_json::json!({
+            "type": "custom_tool_call", "call_id": "script", "name": "exec",
+            "input": "await eval(load(\"run\"))"}),
+        ),
+        row(
+            3,
+            9,
+            "event_msg",
+            item(
+                "plain",
+                serde_json::json!(["bash", "-lc", "make API_KEY=hidden all"]),
+            ),
+        ),
+        row(
+            4,
+            9,
+            "event_msg",
+            item("agent", serde_json::json!(["bash", "-lc", launch])),
+        ),
+        row(
+            5,
+            9,
+            "event_msg",
+            item(
+                "argv",
+                serde_json::json!(["ssh", "-c", "two words", "--token", "hidden"]),
+            ),
+        ),
+        row(6, 9, "event_msg", {
+            let mut declined = item("declined", serde_json::json!(["bash", "-lc", launch]));
+            declined["item"]["status"] = "declined".into();
+            declined["item"]["exit_code"] = (-1).into();
+            declined
+        }),
+        row(7, 9, "event_msg", {
+            let mut later = item("later", serde_json::json!(["bash", "-lc", "tail run.log"]));
+            later["item"]["aggregated_output"] =
+                "session id: 00000000-0000-4000-8000-00000000000a".into();
+            later
+        }),
+    ];
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollout-script.jsonl");
+    fs::write(&path, log.concat())?;
+    let batch = Codex(dir.path().into()).parse(&path, 0, &[])?;
+    let session = &batch.sessions[0];
+    assert!(!format!("{session:?}").contains("hidden"));
+    let mut found = Vec::new();
+    for pair in session.events.windows(2) {
+        let EventKind::ToolCall {
+            call_id,
+            category,
+            command,
+            spawn_hint,
+            arguments_preview,
+            ..
+        } = &pair[0].kind
+        else {
+            continue;
+        };
+        let output = match &pair[1].kind {
+            EventKind::ToolResult {
+                call_id: id,
+                output_preview,
+                exit_code: Some(0),
+                ..
+            } if id == call_id => output_preview.as_str(),
+            _ => "none",
+        };
+        if *category == ToolCategory::Shell {
+            // It ran from the fifth to the ninth second.
+            assert_eq!(pair[0].timestamp_ms, Some(1_797_724_805_000));
+            assert_eq!(pair[0].duration_ms, Some(4000));
+            assert!(arguments_preview.contains("/work/app"));
+        }
+        found.push((
+            call_id.as_str(),
+            *category,
+            command.as_deref(),
+            spawn_hint.as_ref().and_then(|hint| hint.cwd.as_deref()),
+            output,
+        ));
+    }
+    use ToolCategory::{Other, Shell};
+    assert_eq!(
+        found,
+        [
+            ("copied", Other, Some(launch), None, "what it printed"),
+            ("script", Other, None, None, "none"),
+            (
+                "plain",
+                Shell,
+                Some("make API_KEY=[REDACTED] all"),
+                None,
+                ""
+            ),
+            (
+                "agent",
+                Shell,
+                Some(launch),
+                Some("/work/app"),
+                "what it printed"
+            ),
+            (
+                "argv",
+                Shell,
+                Some("ssh -c \"two words\" --token [REDACTED]"),
+                None,
+                ""
+            ),
+            ("declined", Other, Some(launch), None, "none"),
+            (
+                "later",
+                Shell,
+                Some("tail run.log"),
+                None,
+                "session id: 00000000-0000-4000-8000-00000000000a"
+            ),
+        ]
+    );
+    assert_eq!(session.summary.subagent_count, 1);
+    Ok(())
+}
+
+#[test]
+fn arguments_without_a_shell_are_masked_whole() {
+    for argv in [
+        &["deploy", "--token", "hid'den"][..],
+        &["deploy", "--token", "a hid'den \"hidden\" \\"],
+        &["deploy", "--token=a hidden;hidden"],
+        &["deploy", "--token=a'hidden"],
+        &["deploy", "--token", "a=b hidden"],
+        &["deploy", "--token", "a=b,hidden;hidden'hidden"],
+        &["deploy", "--token=a,hidden"],
+        &[
+            "deploy",
+            "--password",
+            "a=b=c hidden",
+            "--token",
+            "--hidden hidden",
+        ],
+        &["send", "Authorization:", "a=b hidden"],
+        &["docker", "run", "-e", "API_KEY=a'hidden hidden", "image"],
+        &["env", "API_KEY=a'hidden hidden", "deploy"],
+        &[
+            "curl",
+            "-b",
+            "sid=a'hidden; other=hidden",
+            "https://example.com",
+        ],
+        &["curl", "-H", "Cookie: sid=a'hidden; other=hidden"],
+    ] {
+        let line = command_line(argv);
+        assert_eq!(shell_words_of(&line), argv, "{line}");
+        let masked = redact::text(&line);
+        assert!(!masked.contains("hid"), "{masked}");
+    }
+    assert_eq!(command_line(&["a", "", "b/c-d=1"]), "a \"\" b/c-d=1");
+}
+
+/// Splits what `command_line` writes.
+#[cfg(test)]
+fn shell_words_of(line: &str) -> Vec<String> {
+    let (mut words, mut quoted) = (vec![String::new()], false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => words.last_mut().unwrap().extend(chars.next()),
+            ' ' if !quoted => words.push(String::new()),
+            _ => words.last_mut().unwrap().push(c),
+        }
+    }
+    words
 }
 
 #[test]

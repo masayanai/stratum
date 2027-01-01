@@ -210,6 +210,9 @@ pub fn render(
                     "Scanned {}  Updated {}  Skipped {}",
                     r.scanned, r.updated, r.skipped
                 )?;
+                if r.too_large > 0 {
+                    writeln!(out, "Too large {}", r.too_large)?;
+                }
                 errors(out, &r.errors)
             })?;
         }

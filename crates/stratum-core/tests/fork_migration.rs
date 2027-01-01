@@ -64,7 +64,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
 }
 
 #[test]
-fn every_layout_of_versions_4_to_12_reaches_the_same_schema() -> Result<()> {
+fn every_layout_of_versions_4_to_13_reaches_the_same_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(Store::open(&fresh)?);
@@ -73,7 +73,7 @@ fn every_layout_of_versions_4_to_12_reaches_the_same_schema() -> Result<()> {
     let version = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     };
-    assert_eq!(version(&fresh)?, 12);
+    assert_eq!(version(&fresh)?, 13);
 
     for (name, steps, number) in [
         ("v4", &[][..], 4),
@@ -93,7 +93,7 @@ fn every_layout_of_versions_4_to_12_reaches_the_same_schema() -> Result<()> {
         for _ in 0..2 {
             let store = Store::open(&path)?;
             let db = Connection::open(&path)?;
-            assert_eq!(version(&db)?, 12, "{name}");
+            assert_eq!(version(&db)?, 13, "{name}");
             assert_eq!(schema(&db)?, expected, "{name}");
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;
@@ -177,6 +177,59 @@ fn version_12_rereads_only_the_logs_of_sessions_with_launches() -> Result<()> {
         let rows = stmt.query_map([], |r| r.try_into())?;
         let stamps: Vec<(i64, i64)> = rows.collect::<rusqlite::Result<_>>()?;
         assert_eq!(stamps, expected);
+        db.execute_batch("UPDATE sources SET modified_ns=7,file_id=8;")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn version_13_rereads_codex_logs_once_and_finds_compressed_ones_by_their_old_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v12.db");
+    drop(Store::open(&path)?);
+    let db = Connection::open(&path)?;
+    for (harness, log) in [
+        (HarnessKind::Codex, "/logs/codex/rollout-a.jsonl"),
+        (HarnessKind::ClaudeCode, "/logs/claude.jsonl"),
+        (HarnessKind::Codex, r"\\?\C:\logs\rollout-b.jsonl.zst"),
+    ] {
+        let summary = SessionSummary::new(harness, log, log);
+        db.execute(
+            "INSERT INTO sessions(id,summary) VALUES(?,?)",
+            params![summary.id, serde_json::to_string(&summary)?],
+        )?;
+        db.execute("INSERT INTO sources VALUES(?,7,1,8,1)", [log])?;
+    }
+    // Version 4 introduced this column as it was until version 12.
+    let (_, old) = TO_V4[4]
+        .split_once("ALTER TABLE sessions ADD COLUMN rollout_path")
+        .unwrap();
+    let (old, _) = old.split_once(");").unwrap();
+    db.execute_batch(&format!(
+        "DROP INDEX by_rollout;
+         ALTER TABLE sessions DROP COLUMN rollout_path;
+         ALTER TABLE sessions DROP COLUMN plain_source;
+         ALTER TABLE sessions ADD COLUMN rollout_path{old});
+         CREATE INDEX by_rollout ON sessions(rollout_path);
+         PRAGMA user_version = 12;"
+    ))?;
+    // The second open must not reread anything again.
+    for codex in [(-1, 0), (7, 8)] {
+        drop(Store::open(&path)?);
+        let mut stmt = db.prepare(
+            "SELECT rollout_path,modified_ns,file_id FROM sessions JOIN sources ON path=source_path
+             ORDER BY rollout_path",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        let rows: Vec<(String, (i64, i64))> = rows.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            rows,
+            [
+                ("/logs/claude.jsonl".into(), (7, 8)),
+                ("/logs/codex/rollout-a.jsonl".into(), codex),
+                ("C:/logs/rollout-b.jsonl".into(), codex),
+            ]
+        );
         db.execute_batch("UPDATE sources SET modified_ns=7,file_id=8;")?;
     }
     Ok(())

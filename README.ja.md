@@ -12,7 +12,7 @@ Stratum は 7 種類のローカルハーネスからセッションログを自
 
 | 取得元 | 自動検出パス | 形式と取り込み方式 |
 | --- | --- | --- |
-| **Codex** | `~/.codex/sessions/**/rollout-*.jsonl`、`~/.codex/archived_sessions/**/rollout-*.jsonl` | 追記型 JSONL |
+| **Codex** | `~/.codex/sessions/**/rollout-*.jsonl`、`~/.codex/archived_sessions/**/rollout-*.jsonl`、および各 `.jsonl.zst` | 追記型 JSONL、Codex による圧縮後は Zstandard |
 | **Claude Code** | `~/.claude/projects/<project>/*.jsonl`、`.../subagents/agent-*.jsonl` | 追記型 JSONL |
 | **OpenCode** | `<data_dir>/opencode/opencode.db`、`<data_dir>/opencode/exports/**/*.json` | 読み取り専用 SQLite WAL 増分スナップショット（`session_v2` と旧形式）および JSON エクスポート |
 | **Pi Coding Agent** | `~/.pi/agent/sessions/**/*.jsonl` | 追記型 v3 JSONL |
@@ -61,7 +61,7 @@ Stratum は **macOS**（`.app`、`.dmg`）、**Windows 10 と 11**（`.exe`、MS
 | **Windows** | `%LOCALAPPDATA%\io.github.masayanai.stratum\stratum.sqlite3` |
 | **Linux** | `$XDG_DATA_HOME/io.github.masayanai.stratum/stratum.sqlite3`（未設定時は `~/.local/share/io.github.masayanai.stratum/stratum.sqlite3`） |
 
-起動時に古いバージョンの索引を検出すると、スキーマ `user_version = 12` へインプレース移行する。スキーマ v5 でトライグラム検索を導入した。スキーマ v6 では、旧形式の Hugging Face インポートを伏字化し、安全でない識別子を安定した v2 擬似識別子へ書き換える一度きりのクリーンアップを追加した。この処理は中断後に再開でき、完了するまで読み取りと CLI RPC を待たせる。スキーマ v7 から v9 はエージェント同士の起動関係を保存し、ローカルログを一度だけ読み直す。スキーマ v10 は Claude Code のトークン数を正すため、そのログを一度だけ読み直す。スキーマ v11 は Codex のコマンドの失敗とターンの中断を記録するため、そのログを一度だけ読み直す。
+起動時に古いバージョンの索引を検出すると、スキーマ `user_version = 13` へインプレース移行する。スキーマ v5 でトライグラム検索を導入した。スキーマ v6 では、旧形式の Hugging Face インポートを伏字化し、安全でない識別子を安定した v2 擬似識別子へ書き換える一度きりのクリーンアップを追加した。この処理は中断後に再開でき、完了するまで読み取りと CLI RPC を待たせる。スキーマ v7 から v9 はエージェント同士の起動関係を保存し、ローカルログを一度だけ読み直す。スキーマ v10 は Claude Code のトークン数を正すため、そのログを一度だけ読み直す。スキーマ v11 は Codex のコマンドの失敗とターンの中断を記録するため、そのログを一度だけ読み直す。スキーマ v13 は `exec` ツールのスクリプトが実行したコマンドを記録するため、もう一度だけ読み直す。
 
 デスクトップは SQLite を開く前にアプリケーションディレクトリと索引を保護する。Unix ではディレクトリを `0700` とし、索引、ロック、ジャーナル、WAL の各ファイルが `0600` の通常ファイルでハードリンクを持たないことを要求する。Windows では現在のユーザーの LocalAppData ACL を検査する。デスクトップの存続中は単一インスタンスロックを保持する。索引にはプロンプト、ツール出力、インポート済みデータが含まれるため、機密情報を含むローカルデータとして取り扱う必要がある。
 

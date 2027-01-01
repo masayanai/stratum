@@ -153,7 +153,7 @@ fn partial_reports_keep_their_machine_output_and_distinct_exit() {
     for (args, report) in [
         (
             vec!["sync"],
-            json!({"scanned":2,"updated":1,"skipped":0,"errors":["bad path"]}),
+            json!({"scanned":2,"updated":1,"skipped":0,"too_large":1,"errors":["bad path"]}),
         ),
         (
             vec!["import", "input"],
@@ -164,6 +164,13 @@ fn partial_reports_keep_their_machine_output_and_distinct_exit() {
         assert_eq!(code, 6);
         assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), report);
     }
+    // The report of an older app does not have this count.
+    let old = json!({"scanned":2,"updated":1,"skipped":0,"errors":[]});
+    let (_, table) = render(Format::Table, &["sync"], &old);
+    assert!(!table.contains("Too large"));
+    let new = json!({"scanned":2,"updated":1,"skipped":0,"too_large":1,"errors":["bad path"]});
+    let (_, table) = render(Format::Table, &["sync"], &new);
+    assert!(table.contains("Too large 1") && table.contains("bad path"));
     assert_eq!(exit_code(&unavailable()), 3);
     assert_eq!(exit_code(&RpcError::new("unauthorized", "", false)), 4);
     assert_eq!(exit_code(&RpcError::new("operation_failed", "", false)), 5);

@@ -1,6 +1,6 @@
 use crate::Store;
 use anyhow::Result;
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{event::ModifyKind, Event, EventKind, RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -79,6 +79,14 @@ fn changed_file(kind: &EventKind, mut path: PathBuf) -> Option<PathBuf> {
     let database = log.map(str::to_owned);
     match kind {
         EventKind::Access(_) => return None,
+        // Codex removes a log after it wrote the compressed form next to it. Only then
+        // does that form count. Some systems do not tell which name of a moved file this is.
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+            if path.extension().is_some_and(|ext| ext == "jsonl") && !path.exists() =>
+        {
+            path.as_mut_os_string().push(".zst");
+            return Some(path);
+        }
         // Grok databases are only read once the log next to them is gone.
         EventKind::Remove(_) if database.as_deref() != Some("sqlite") => return None,
         _ => {}
@@ -190,8 +198,9 @@ pub fn watch_sessions(
 
 #[test]
 fn database_log_events_name_the_database() {
-    use notify::event::{AccessKind, ModifyKind, RemoveKind};
+    use notify::event::{AccessKind, RemoveKind, RenameMode};
     let change = EventKind::Modify(ModifyKind::Any);
+    let moved = EventKind::Modify(ModifyKind::Name(RenameMode::From));
     let removal = EventKind::Remove(RemoveKind::File);
     for (kind, path, expected) in [
         (change, "a/opencode.db-wal", Some("a/opencode.db")),
@@ -200,6 +209,10 @@ fn database_log_events_name_the_database() {
         (change, "a/log.jsonl", Some("a/log.jsonl")),
         (removal, "a/session.sqlite-wal", Some("a/session.sqlite")),
         (removal, "a/session.sqlite", None),
+        (removal, "a/log.jsonl", Some("a/log.jsonl.zst")),
+        (removal, "a/log.jsonl.zst", None),
+        (moved, "a/log.jsonl", Some("a/log.jsonl.zst")),
+        (moved, "Cargo.toml", Some("Cargo.toml")),
         (removal, "a/opencode.db-wal", None),
         (
             EventKind::Access(AccessKind::Any),

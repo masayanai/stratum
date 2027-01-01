@@ -12,7 +12,7 @@ use std::{
 };
 use stratum_types::{
     DatabaseCursor, DatabaseReader, EventKind, HarnessAdapter, HarnessKind, ParseBatch,
-    SessionSummary, SyncReport,
+    SessionSummary, SyncReport, TooLarge,
 };
 
 pub(crate) fn database_changed(path: &Path, modified_ns: i64) -> bool {
@@ -224,6 +224,13 @@ impl Plan {
             Stamp::read(Path::new(&self.source))? == self.stamp,
             "source changed before commit, retry on next sync"
         );
+        // Codex restores a log to continue it. What the compressed form holds is older.
+        if let Some(plain) = self.source.strip_suffix(".zst") {
+            ensure!(
+                !std::fs::symlink_metadata(plain).is_ok_and(|file| file.is_file()),
+                "uncompressed log appeared, retry on next sync"
+            );
+        }
         Ok(())
     }
 
@@ -243,6 +250,15 @@ impl Plan {
         if self.offset == 0 {
             db.prepare_cached("DELETE FROM sessions WHERE source_path=?")?
                 .execute([&self.source])?;
+            // Codex replaces a log by its compressed form, and back to continue it. The
+            // session moves along by its ID. Forget the cursor of the other form, or it
+            // could apply to a later file at that path.
+            let other = match self.source.strip_suffix(".zst") {
+                Some(plain) => plain.to_owned(),
+                None => format!("{}.zst", self.source),
+            };
+            db.prepare_cached("DELETE FROM sources WHERE path=?")?
+                .execute([other])?;
         }
         let mut ids = Vec::new();
         for mut session in batch.sessions {
@@ -557,6 +573,12 @@ fn wave_len(plans: &[Plan]) -> usize {
     plans.len()
 }
 
+/// Notes a file that could not be indexed. The sync goes on with the others.
+fn failed(report: &mut SyncReport, source: &str, err: &anyhow::Error) {
+    report.too_large += u32::from(err.is::<TooLarge>());
+    report.errors.push(format!("{source}: {err}"));
+}
+
 fn sync_group(
     writer: &Mutex<impl BorrowMut<Store>>,
     adapter: &dyn HarnessAdapter,
@@ -572,7 +594,7 @@ fn sync_group(
                 let count = batch.sessions.iter().map(|s| s.events.len()).sum::<usize>();
                 ready.push_back((plan, batch, count));
             }
-            Err(err) => report.errors.push(format!("{}: {err}", plan.source)),
+            Err(err) => failed(report, &plan.source, &err),
         }
     }
     while !ready.is_empty() {
@@ -617,7 +639,7 @@ fn sync_group(
             for (plan, count) in written.into_iter().rev() {
                 match plan.parse(adapter) {
                     Ok(batch) => ready.push_front((plan, batch, count)),
-                    Err(err) => report.errors.push(format!("{}: {err}", plan.source)),
+                    Err(err) => failed(report, &plan.source, &err),
                 }
             }
             continue;

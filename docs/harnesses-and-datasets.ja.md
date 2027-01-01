@@ -22,7 +22,7 @@ Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエ�
 
 | ハーネス | 正規 ID 接頭辞 | macOS と Linux の検出パス | Windows の検出パス | 取り込み方式 |
 | --- | --- | --- | --- | --- |
-| **Codex** | `codex:` | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` | `%USERPROFILE%\.codex\sessions\**\rollout-*.jsonl`<br>`%USERPROFILE%\.codex\archived_sessions\**\rollout-*.jsonl` | 追記型 JSONL |
+| **Codex** | `codex:` | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl`<br>および各 `.jsonl.zst` | `%USERPROFILE%\.codex\sessions\**\rollout-*.jsonl`<br>`%USERPROFILE%\.codex\archived_sessions\**\rollout-*.jsonl` | 追記型 JSONL |
 | **Claude Code** | `claude:` | `~/.claude/projects/<project>/*.jsonl`<br>`~/.claude/projects/<project>/<session>/subagents/agent-*.jsonl` | `%USERPROFILE%\.claude\projects\<project>\*.jsonl`<br>`%USERPROFILE%\.claude\projects\<project>\<session>\subagents\agent-*.jsonl` | 追記型 JSONL |
 | **OpenCode** | `opencode:` | `$XDG_DATA_HOME/opencode/opencode.db`<br>`~/.local/share/opencode/opencode.db`<br>`.../opencode/exports/**/*.json` | `%LOCALAPPDATA%\opencode\opencode.db`<br>`%APPDATA%\opencode\opencode.db`<br>`%USERPROFILE%\.local\share\opencode\opencode.db`<br>`...\opencode\exports\**\*.json` | 増分 SQLite WAL スナップショット（`opencode.db`）とスナップショット JSON（`exports`） |
 | **Pi Coding Agent** | `pi:` | `~/.pi/agent/sessions/**/*.jsonl` | `%USERPROFILE%\.pi\agent\sessions\**\*.jsonl` | 追記型 v3 JSONL |
@@ -42,7 +42,9 @@ Stratum は macOS、Windows、Linux 上で 7 種類の AI コーディングエ�
    - `source.subagent.thread_spawn.parent_thread_id`、`forked_from_id`、`parent_thread_id` から `parent_session_id` を抽出する。
    - `encrypted_content` は削除し、`compaction` 項目は不透明データを索引化せず `SystemOrState` の区切りイベントとして記録する。
    - 終了コードは構造化フィールド `output.exit_code`、または出力先頭の `Process exited with code` および `Exit code:` 行から抽出する。
-   - 失敗したコマンドは `item_completed` レコードから読み取る。コマンド自体が呼び出しである場合は、その呼び出しの結果を失敗とする。`exec` ツールのスクリプトは複数のコマンドを起動できるため、失敗したコマンドごとに `exec_command` という名前の独立した `ToolResult` を記録する。
+   - コマンドは `item_completed` レコードから読み取る。コマンド自体が呼び出しであり、失敗した場合は、その呼び出しの結果を失敗とする。`exec` ツールのスクリプトは複数のコマンドを起動できるため、コマンドごとに `exec_command` という名前の独立した `ToolCall` と `ToolResult` を、コマンドライン、ディレクトリ、開始時刻、所要時間とともに記録する。スクリプト自体の呼び出しのカテゴリは `other` とする。出力は通常スクリプトも返すため、コマンドが失敗した場合、エージェントを起動した可能性がある場合、セッション ID を出力した場合だけ結果にも保存する。拒否されたコマンドは起動として扱わない。0.148 より前の Codex はこのレコードを書かない。
+   - Codex が `rollout-*.jsonl.zst` に圧縮したログも読む。メモリ上でストリームとして展開し、`~/.codex` 以下には何も書き込まない。伏字化は圧縮前のログと同じである。展開後のサイズは圧縮サイズの 100 倍まで（下限 1 MiB、上限 128 MiB）とし、超えるログは読み飛ばして同期レポートの `too_large` に数える。索引にあるそのセッションの内容は残る。圧縮ログが壊れている場合も同様に残る。後述の JSON 構造の上限を超えるレコードを含む圧縮ログも、同様に読み飛ばして数える。
+   - Codex はログを圧縮形式に置き換え、セッションを再開すると元に戻す。セッションの ID とリンクは変わらず、索引には一度だけ登録する。両方のファイルがある間は、圧縮前のファイルだけを使う。
    - `turn_aborted` レコードごとに、ラベル `turn-aborted` の `SystemOrState` イベントを記録する。ただし、親から複製された履歴は除く。
 
 2. **Claude Code（`crates/stratum-adapters/src/claude_code.rs`）**

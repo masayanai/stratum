@@ -20,7 +20,7 @@ All adapters resolve user directories through `stratum_types::home_dir()` and `s
 
 | Harness | Canonical ID Prefix | macOS / Linux Paths | Windows Paths | Ingestion Mode |
 | --- | --- | --- | --- | --- |
-| **Codex** | `codex:` | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` | `%USERPROFILE%\.codex\sessions\**\rollout-*.jsonl`<br>`%USERPROFILE%\.codex\archived_sessions\**\rollout-*.jsonl` | Append-only JSONL |
+| **Codex** | `codex:` | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl`<br>and both as `.jsonl.zst` | `%USERPROFILE%\.codex\sessions\**\rollout-*.jsonl`<br>`%USERPROFILE%\.codex\archived_sessions\**\rollout-*.jsonl`<br>and both as `.jsonl.zst` | Append-only JSONL, or a Zstd snapshot of it |
 | **Claude Code** | `claude:` | `~/.claude/projects/<project>/*.jsonl`<br>`~/.claude/projects/<project>/<session>/subagents/agent-*.jsonl` | `%USERPROFILE%\.claude\projects\<project>\*.jsonl`<br>`%USERPROFILE%\.claude\projects\<project>\<session>\subagents\agent-*.jsonl` | Append-only JSONL |
 | **OpenCode** | `opencode:` | `$XDG_DATA_HOME/opencode/opencode.db`<br>`~/.local/share/opencode/opencode.db`<br>`.../opencode/exports/**/*.json` | `%LOCALAPPDATA%\opencode\opencode.db`<br>`%APPDATA%\opencode\opencode.db`<br>`%USERPROFILE%\.local\share\opencode\opencode.db`<br>`...\opencode\exports\**\*.json` | Incremental SQLite WAL snapshot (`opencode.db`) + snapshot JSON (`exports`) |
 | **Pi Coding Agent** | `pi:` | `~/.pi/agent/sessions/**/*.jsonl` | `%USERPROFILE%\.pi\agent\sessions\**\*.jsonl` | Append-only v3 JSONL |
@@ -38,7 +38,9 @@ Both initial discovery (`discover_and_sync`) and the live watcher (`watch_roots`
    - Extracts `parent_session_id` from `source.subagent.thread_spawn.parent_thread_id`, `forked_from_id`, or `parent_thread_id`.
    - Removes `encrypted_content` and emits a compact `SystemOrState` marker for `compaction` items without indexing opaque blobs.
    - Extracts shell exit codes from structured `output.exit_code` or leading `Process exited with code` / `Exit code:` lines.
-   - Reads failed commands from `item_completed` records. A command that is itself a call marks the result of that call as failed. A script run by the `exec` tool can start several commands, so each failed one becomes a `ToolResult` of its own, named `exec_command`.
+   - Reads commands from `item_completed` records. A command that is itself a call marks the result of that call as failed if it failed. A script run by the `exec` tool can start several commands, so each one becomes a `ToolCall` and a `ToolResult` of its own, named `exec_command`, with its command line, directory, start time and duration. The call of the script itself has the category `other`. The script normally returns the output too, so the result repeats it only if the command failed, may have started an agent, or printed a session ID. A declined command is no launch. Codex before 0.148 did not write these records.
+   - Reads logs that Codex compressed to `rollout-*.jsonl.zst`. They are decoded as a stream in memory, and nothing is written below `~/.codex`. Masking is the same as for uncompressed logs. A log may decode to 100 times its compressed size, at least 1 MiB and at most 128 MiB. A larger one is skipped, counted as `too_large` in the sync report, and what the index already holds of that session stays. So does a session whose compressed log is damaged. A compressed log with a record over the JSON structure limit below is skipped and counted in the same way.
+   - Codex replaces a log by its compressed form, and back when the session continues. The session keeps its ID and its links, and is indexed once. While both files exist, only the uncompressed one counts.
    - Emits a `SystemOrState` event with label `turn-aborted` for each `turn_aborted` record, except in history copied from a parent.
 
 2. **Claude Code (`crates/stratum-adapters/src/claude_code.rs`)**
