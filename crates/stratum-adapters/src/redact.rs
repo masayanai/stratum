@@ -1,7 +1,17 @@
 //! Apply before deriving summaries, previews, search text or lazy payloads.
 use regex::Regex;
 use serde_json::Value;
-use std::{borrow::Cow, path::Path, sync::LazyLock};
+use std::{borrow::Cow, ops::Range, path::Path, sync::LazyLock};
+
+// The start of a word. In JSON and in `$'..'`, an escape such as `\n` can precede it, and
+// in a URL `%3D`. Their last character would otherwise count as a part of the word.
+macro_rules! boundary {
+    () => {
+        r"(?:(?-u:\b)|\\(?:[abefnrtv0]|x[0-9a-f]{1,2}|u[0-9a-f]{1,8}|[0-7]{1,3})|%[0-9a-f]{2})"
+    };
+}
+
+mod shell;
 
 const MASK: &str = "[REDACTED]";
 
@@ -97,28 +107,63 @@ macro_rules! cookie_pairs {
     };
 }
 
-// ASCII token boundaries keep searches fast on long multilingual tool output.
-// The first two captures retain names of headers and assignments and CLI flags,
-// never their values. The third keeps quotes balanced.
-static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
+// Each of these is searched for on its own, so that one cannot hide another. The ASCII
+// boundaries keep searches fast on long multilingual tool output. The first capture is
+// what stays in front of a secret.
+
+// Cookie headers hold several pairs, so mask through the last one. After an unquoted
+// `COOKIE=`, the value ends at a space.
+static COOKIES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?ix)
-    # Cookie headers hold several pairs, so mask through the last one. After an
-    # unquoted `COOKIE=`, the value ends at a space.
-    ((?-u:\b)(?:set-|[a-z0-9_]+_)?cookies?2?\\*["']?\s*(?::\s*\\*["']?|=\s*\\*["']))
-        "#,
+        "(?ix)(",
+        boundary!(),
+        r#"(?:set-|[a-z0-9_]+_)?cookies?2?\\*["']?\s*(?::\s*\\*["']?|=\s*\\*["']))"#,
         cookie_pairs!(),
-        r#"
-    |((?-u:\b)(?:[a-z0-9_]+_)?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?|private[_-]?)?token|password|passwd|(?:client[_-]?)?secret|secret_access_key|secret[_-]?key|credential(?:[_-]?id)?|authorization|cookies?)(?-u:\b)["']?\s*[:=]\s*|--(?:api-key|password|token|secret|cookie)\s+)
-    (?:"(?:\\.|[^"\\])*"|'[^']*'|(?:(?:bearer|basic)\s+)?["']?[^\s,;}"'&]+)
-    |(?-u:\b)bearer\s+[a-z0-9._~+/=-]+
-    # No boundary: an escape such as `\n` or `%3D` can precede the key.
-    |xai-(["']{0,2})[a-z0-9_-]{8,}
-    |(?-u:\b)(?:(?:sk-|rk-|key-|glpat-|hf_)[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]+|xox[baprs]-[a-z0-9-]+|AKIA[A-Z0-9]{16}|AIza[a-z0-9_-]{30,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)
-        "#,
     ))
     .unwrap()
 });
+
+// The value goes on through the end of its shell word. `PGPASSWORD` has no separator.
+static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "(?ix)(",
+        boundary!(),
+        r#"(?:[a-z0-9_]*(?:password|passwd)|sshpass
+            |(?:[a-z0-9_]+_)?(?:mysql_pwd|api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?|private[_-]?)?token
+                |(?:client[_-]?)?secret|secret_access_key|secret[_-]?key|credential(?:[_-]?id)?|authorization|cookies?)
+            )(?-u:\b)\\*["']?\s*[:=]\s*
+        |--(?:api-key|password|token|secret|cookie)\s+)"#,
+    ))
+    .unwrap()
+});
+static ASSIGNED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)\A(?:"(?:\\.|[^"\\])*"|'[^']*'|(?:(?:bearer|basic)\s+)?["']?[^\s,;}"'&]+)"#)
+        .unwrap()
+});
+
+static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "(?i)(",
+        boundary!(),
+        r")(?:bearer)\s+[a-z0-9._~+/=-]+"
+    ))
+    .unwrap()
+});
+
+static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "(?ix)(",
+        boundary!(),
+        r")(?:(?:sk-|rk-|key-|glpat-|hf_)[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]+
+            |xox[baprs]-[a-z0-9-]+|AKIA[A-Z0-9]{16}|AIza[a-z0-9_-]{30,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)",
+    ))
+    .unwrap()
+});
+
+// No boundary: other text can precede the key directly. The second capture keeps quotes
+// balanced.
+static XAI_KEYS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)()xai-(["']{0,2})[a-z0-9_-]{8,}"#).unwrap());
 
 // Credentials in URLs, between the scheme and the `@` before the host. Slashes
 // can be escaped, as some programs do in JSON. This is a
@@ -353,8 +398,97 @@ fn mask(input: &str) -> Cow<'_, str> {
             text = Cow::Owned(masked);
         }
     }
-    apply(&mut text, &SECRETS, "${1}${2}[REDACTED]${3}");
+    if let Some(masked) = mask_secrets(&text) {
+        text = Cow::Owned(masked);
+    }
     text
+}
+
+/// Masks cookies, assigned values, tokens, and passwords in the arguments of some
+/// programs. Where two of them overlap, all of both is hidden.
+fn mask_secrets(input: &str) -> Option<String> {
+    let mut words = shell::Words::new(input);
+    // What to replace, and what to put in front of the mask and behind it.
+    let mut secrets: Vec<(Range<usize>, [&str; 2])> = vec![];
+    for pattern in [&COOKIES, &TOKENS, &XAI_KEYS] {
+        secrets.extend(pattern.captures_iter(input).map(|found| {
+            let whole = found.get(0).unwrap();
+            let start = found.get(1).map_or(whole.start(), |kept| kept.end());
+            let quotes = found.get(2).map_or("", |quotes| quotes.as_str());
+            (start..whole.end(), ["", quotes])
+        }));
+    }
+    // `Bearer` can also end what follows another one.
+    let mut at = 0;
+    while let Some(found) = BEARER.captures_at(input, at) {
+        let start = found.get(1).unwrap().end();
+        secrets.push((start..found.get(0).unwrap().end(), [""; 2]));
+        at = start + "bearer".len();
+    }
+    // How far the two ways to read a value have come, so that no text is read often.
+    let (mut at, mut matched, mut covered) = (0, 0, 0);
+    while let Some(found) = ASSIGNED.captures_at(input, at) {
+        // The value can hold the name of another secret, whose value goes further.
+        at = found.get(0).unwrap().end();
+        // A plain value inside another one ends with it. Only these can go further.
+        let further = |prefix: &str| {
+            let start = input.as_bytes()[at..].get(..prefix.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+        };
+        if at < matched && !["'", "\"", "bearer", "basic"].into_iter().any(further) {
+            continue;
+        }
+        let Some(value) = ASSIGNED_VALUE.find(&input[at..]) else {
+            continue;
+        };
+        let mut secret = at..at + value.end();
+        matched = matched.max(secret.end);
+        if at >= covered {
+            // After a colon, the value is more likely a field or prose than a command.
+            let stops = match found[1].trim_end().ends_with(':') {
+                true => shell::FIELD,
+                false => shell::VALUE,
+            };
+            covered = words.end(at, stops);
+            // The pattern also takes the backslashes of a closing quote.
+            let more = input.get(covered..secret.end).unwrap_or_default();
+            if covered > at && more.bytes().all(|b| b == b'\\') {
+                secret = shell::inside_json_quotes(input, at..covered);
+            }
+        }
+        // A number in JSON inside text becomes a string, so that it stays valid.
+        let key = found.get(1).unwrap().as_str().trim_end();
+        let key = key.strip_suffix(':').map_or("", str::trim_end);
+        let quote = &key[key.trim_end_matches('"').trim_end_matches('\\').len()..];
+        let value = &input[secret.clone()];
+        let bare = secret.start == at && !value.starts_with(['"', '\'', '\\', '$']);
+        let quote = if bare && quote.starts_with('\\') {
+            quote
+        } else {
+            ""
+        };
+        secrets.push((secret, [quote; 2]));
+    }
+    let arguments = shell::arguments(input, &mut words);
+    secrets.extend(arguments.into_iter().map(|secret| (secret, [""; 2])));
+    secrets.sort_by_key(|(secret, _)| secret.start);
+
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut secrets = secrets.into_iter().peekable();
+    while let Some((mut secret, [front, mut behind])) = secrets.next() {
+        while let Some((next, [_, quotes])) = secrets.next_if(|(next, _)| next.start < secret.end) {
+            if next.end > secret.end {
+                (secret.end, behind) = (next.end, if front.is_empty() { quotes } else { front });
+            }
+        }
+        output.push_str(&input[copied..secret.start]);
+        for part in [front, MASK, behind] {
+            output.push_str(part);
+        }
+        copied = secret.end;
+    }
+    (copied > 0).then(|| output + &input[copied..])
 }
 
 static HOME: LazyLock<Regex> = LazyLock::new(|| {
@@ -553,22 +687,24 @@ fn sanitize(v: &mut Value, hide_home: bool, depth: usize) {
                         | "secret_access_key"
                         | "secretaccesskey"
                         | "secretkey"
-                        | "passwd"
+                        | "sshpass"
+                        | "mysql_pwd"
                         | "clientsecret"
                         | "accesstoken"
                         | "refreshtoken"
-                        | "password"
                         | "secret"
                         | "private_key"
                 ) || [
                     "_api_key",
                     "_token",
-                    "_password",
                     "_secret",
                     "_secret_access_key",
                     // Without a separator, as in `sessionCookie`.
                     "cookie",
                     "cookies",
+                    "password",
+                    "passwd",
+                    "_mysql_pwd",
                 ]
                 .iter()
                 .any(|suffix| key.ends_with(suffix))
@@ -678,7 +814,7 @@ mod tests {
             ),
             (
                 format!("{key}-Cookie: sid=hidden1"),
-                "[REDACTED]: sid=hidden1",
+                "[REDACTED]: [REDACTED]",
             ),
             (
                 "curl -H \"X-Key: xai-\"hidden0123 u".into(),
@@ -971,6 +1107,218 @@ mod tests {
             "curl -H 'X-Cookie-Policy: a=b' u",
         ] {
             assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn redacts_assigned_values_through_the_end_of_the_shell_word() {
+        for (input, expected) in [
+            (r"PASSWORD=$'hid\'den 1' run", "PASSWORD=[REDACTED] run"),
+            (r"TOKEN=hidden1\ hidden2\;x run", "TOKEN=[REDACTED] run"),
+            (r"password='it'\''s hidden' x", "password=[REDACTED] x"),
+            ("--password \\\n  hidden1 x", "--password [REDACTED] x"),
+            ("PGPASSWORD=hidden psql", "PGPASSWORD=[REDACTED] psql"),
+            ("TOKEN=hid\" den\" run", "TOKEN=[REDACTED] run"),
+            (
+                "echo \"TOKEN=hidden\" \"run\"",
+                "echo \"TOKEN=[REDACTED]\" \"run\"",
+            ),
+            (r"TOKEN=hidden\\ --dry-run", "TOKEN=[REDACTED] --dry-run"),
+            (
+                "TOKEN='hid\"den' TOKEN=hid\" den\" run",
+                "TOKEN=[REDACTED] TOKEN=[REDACTED] run",
+            ),
+            ("PGPASSWORD=hid,den} psql", "PGPASSWORD=[REDACTED]} psql"),
+            (r"TOKEN=hid,\ den run", "TOKEN=[REDACTED] run"),
+            (
+                r#"out {"cmd":"TOKEN=hid\"den 1\" run","b":true}"#,
+                r#"out {"cmd":"TOKEN=[REDACTED] run","b":true}"#,
+            ),
+            (
+                r#"out {"cmd":"echo \"TOKEN=hidden\" \"run\""}"#,
+                r#"out {"cmd":"echo \"TOKEN=[REDACTED]\" \"run\""}"#,
+            ),
+            ("TOKEN=hid'den\nhidden'hidden run", "TOKEN=[REDACTED] run"),
+            (
+                "token=it's fine\na\nusers' b",
+                "token=[REDACTED] fine\na\nusers' b",
+            ),
+            (
+                "token=it's fine\na\nuser's b",
+                "token=[REDACTED] fine\na\nuser's b",
+            ),
+            ("TOKEN=hid,'den 1' run", "TOKEN=[REDACTED] run"),
+            ("TOKEN=hid\"den\nhidden 1\" run", "TOKEN=[REDACTED] run"),
+            (
+                r"$'a\U0000000aghp_hidden12345'",
+                r"$'a\U0000000a[REDACTED]'",
+            ),
+            (
+                r#"out "{\"password\":\"hidden\\\\\"}""#,
+                r#"out "{\"password\":\"[REDACTED]\"}""#,
+            ),
+            (
+                r#"out {"a":"TOKEN=hidden","b":1,"token":123,"c":"d"}"#,
+                r#"out {"a":"TOKEN=[REDACTED]","b":1,"token":[REDACTED],"c":"d"}"#,
+            ),
+            ("f(token=hidden, b=1)", "f(token=[REDACTED], b=1)"),
+            ("TOKEN=hidden\\\\\nprintf x", "TOKEN=[REDACTED]\nprintf x"),
+            (
+                r#"out "{\"password\":123,\"b\":\"c\"}""#,
+                r#"out "{\"password\":\"[REDACTED]\",\"b\":\"c\"}""#,
+            ),
+            // The first value holds the name of another secret.
+            (
+                "PGPASSWORD=Cookie: hidden",
+                "PGPASSWORD=[REDACTED] [REDACTED]",
+            ),
+            (
+                r#"a.jsonl:3:{"cmd":"TOKEN=\"hid den\" run","b":"c"}"#,
+                r#"a.jsonl:3:{"cmd":"TOKEN=\"[REDACTED]\" run","b":"c"}"#,
+            ),
+            (
+                r#"out {"cmd":"TOKEN='hid den'","b":"c"}"#,
+                r#"out {"cmd":"TOKEN=[REDACTED]","b":"c"}"#,
+            ),
+            (
+                r#"out "{\"password\":\"hid den\",\"b\":\"c\"}""#,
+                r#"out "{\"password\":\"[REDACTED]\",\"b\":\"c\"}""#,
+            ),
+            (r"a\nghp_hidden12345 b", r"a\n[REDACTED] b"),
+            (r"a\ntoken=hidden b", r"a\ntoken=[REDACTED] b"),
+            ("a%3Dsk-hidden12345", "a%3D[REDACTED]"),
+        ] {
+            assert_eq!(text(input), expected);
+            assert_eq!(text(expected), expected);
+        }
+        let mut data = json!({"PGPASSWORD": "hidden", "SSHPASS": "hidden", "MYSQL_PWD": "hidden"});
+        value(&mut data);
+        assert!(!data.to_string().contains("hidden"));
+        // Text behind a value stays.
+        for (input, rest) in [
+            (
+                "password: don't tell them\nit's new",
+                " tell them\nit's new",
+            ),
+            (r#"{"token":"a","x":"y z"#, r#","x":"y z"#),
+            ("token = 'a'\nlet x = 'b'", "\nlet x = 'b'"),
+        ] {
+            assert!(text(input).ends_with(rest), "{}", text(input));
+        }
+    }
+
+    #[test]
+    fn redacts_passwords_in_arguments_of_known_programs() {
+        for (input, expected) in [
+            (
+                "sshpass -p 'hid den' ssh -p 22 h",
+                "sshpass -p [REDACTED] ssh -p 22 h",
+            ),
+            (
+                "sshpass \\\n-p hidden ssh h",
+                "sshpass \\\n-p [REDACTED] ssh h",
+            ),
+            ("mysql $-phidden d", "mysql [REDACTED] d"),
+            (
+                r#"out {"cmd":"curl\t-u a:hidden\tu"}"#,
+                r#"out {"cmd":"curl\t-u [REDACTED]"}"#,
+            ),
+            (
+                r#"out {"cmd":"curl \\\n  -s\t-u \\\n a:hidden u"}"#,
+                r#"out {"cmd":"curl \\\n  -s\t-u \\\n [REDACTED] u"}"#,
+            ),
+            ("mysql -p1234:5678 d", "mysql -p[REDACTED] d"),
+            ("mysql \"-phid den\" d", "mysql \"-p[REDACTED]\" d"),
+            (
+                "sshpass -phidden mysql -phidden d",
+                "sshpass -p[REDACTED] mysql -p[REDACTED] d",
+            ),
+            (
+                "mysql -u a -p\"hid den\" d < in.sql",
+                "mysql -u a -p[REDACTED] d < in.sql",
+            ),
+            (
+                "bash -c 'mysqldump -phidden d' && x -p1",
+                "bash -c 'mysqldump -p[REDACTED] d' && x -p1",
+            ),
+            (
+                "curl -sSu a:hidden -o f u | sh -u a:b",
+                "curl -sSu [REDACTED] -o f u | sh -u a:b",
+            ),
+            (
+                "curl --user=a:hidden --proxy-user 'b:hidden' u",
+                "curl --user=[REDACTED] --proxy-user [REDACTED] u",
+            ),
+            (
+                "curl -d \"$(mysql -phidden d)\" -u a:hidden u",
+                "curl -d \"$(mysql -p[REDACTED] d)\" -u [REDACTED] u",
+            ),
+            (
+                r#"out {"cmd":"mysql -p\"hid den\" d","b":"c"}"#,
+                r#"out {"cmd":"mysql -p\"[REDACTED]\" d","b":"c"}"#,
+            ),
+        ] {
+            assert_eq!(text(input), expected);
+            assert_eq!(text(expected), expected);
+        }
+        for plain in [
+            "mysql -u root -p db",
+            "curl -u user https://example.com",
+            "docker run --name mysql -p3306:3306 mysql:8",
+            "docker run -p80:80 mysql",
+            "ssh -p 22 host; grep -p x; mkdir -pv a:b",
+            "curl -o out -fsSL https://example.com/a:b",
+            "sshpass -f file ssh -p 22 host",
+            "the mysql manual says -p asks",
+        ] {
+            assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn masking_shell_words_stays_linear() {
+        // Quotes of ever more backslashes, none of which closes.
+        let mut text_with_quotes: String = (0..2048)
+            .map(|i| format!("token={}\"a\n", "\\".repeat(2 * i + 1)))
+            .collect();
+        text_with_quotes += &"x".repeat(8 << 20);
+        let start = std::time::Instant::now();
+        text(&text_with_quotes);
+        assert!(start.elapsed().as_secs() < 20);
+        // A quote that is longer than what is searched hides the rest of its line.
+        let long = format!("TOKEN=a\"{} hidden\" run\nb", "a".repeat(LONGEST_COOKIE));
+        assert_eq!(text(&long), "TOKEN=[REDACTED]\nb");
+        let start = std::time::Instant::now();
+        text(&format!(
+            "out {{\"cmd\":\"curl a{}x\"}}",
+            "\\".repeat(8 << 20)
+        ));
+        assert!(start.elapsed().as_secs() < 20);
+        for part in [
+            "token='a ",
+            "token=token=a\"",
+            "token=",
+            "token:",
+            "\"token=a\\\"",
+            "\"curl\\t",
+            "\\",
+            "curl \\\\\\n",
+            "bearer ",
+            "token='token=\"",
+            "token=a\" \"",
+            "token=a'b\"c\\\"d ",
+            "token=\\\"a ",
+            "token=$'a\\' ",
+            "curl 'a ",
+            "curl \"curl 'b\" ",
+            "mysql -p\"a ",
+            "sshpass \\\"curl -u ",
+            "token=a\\\\\n",
+        ] {
+            let line = part.repeat(40_000);
+            let start = std::time::Instant::now();
+            text(&line);
+            assert!(start.elapsed().as_secs() < 20, "{part}");
         }
     }
 

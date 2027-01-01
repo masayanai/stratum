@@ -138,6 +138,19 @@ pub(crate) fn record_report(tx: &Connection, session: &str, call: &str, cli: &st
     Ok(true)
 }
 
+/// Whether an earlier call of the session can have started this harness: a command that
+/// names it, or a script that names it, runs other scripts, or is not known.
+pub(crate) fn may_launch(tx: &Connection, session: &str, before: u32, cli: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT 1 FROM invocations i WHERE parent_id=?1 AND event_index<?2 AND native=0
+             AND CASE WHEN wrapped=0 THEN target=?3 ELSE coalesce((
+                SELECT max(l.runs IS NOT NULL OR l.target=?3) FROM launchers l
+                WHERE l.session_id=i.parent_id AND l.event_index=i.event_index),1) END",
+        )?
+        .exists(params![session, before, cli])?)
+}
+
 struct Child {
     id: String,
     harness: String,

@@ -5,7 +5,7 @@ use anyhow::Result;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 use stratum_types::*;
 
 static SESSION_ID: LazyLock<Regex> = LazyLock::new(|| {
@@ -74,7 +74,15 @@ fn record_printed(tx: &Connection, s: &SessionSummary, index: u32, output: &str)
     if !launched {
         return Ok(());
     }
-    if let Some(id) = printed_session(output).filter(|id| *id != s.native_id) {
+    // A report about a harness that this session did not launch is about someone else's
+    // child, even if a session of another harness has the same ID.
+    let mut output = Cow::Borrowed(output);
+    if let Report::One(cli, _) = report(&output) {
+        if !wrappers::may_launch(tx, &s.id, index, cli)? {
+            output = CHILD_SESSION.replace_all(&output, "").into_owned().into();
+        }
+    }
+    if let Some(id) = printed_session(&output).filter(|id| *id != s.native_id) {
         tx.prepare_cached(
             "INSERT OR REPLACE INTO printed(session_id,native_id,event_index) VALUES(?,?,?)",
         )?
