@@ -311,7 +311,7 @@ fn is_shell(program: &str) -> bool {
 /// value. It reads a value in double quotes to the end. Other forms can come in pieces.
 fn command_line(argv: &[&str]) -> String {
     fn quote(text: &str) -> String {
-        let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c);
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+=".contains(c);
         if !text.is_empty() && text.chars().all(plain) {
             return text.into();
         }
@@ -324,14 +324,23 @@ fn command_line(argv: &[&str]) -> String {
         }
         quoted + "\""
     }
-    let word = |word: &&str| match word.split_once('=') {
-        // `--token="a b"`
-        Some((name, value)) if !name.is_empty() && quote(name) == name => {
-            format!("{name}={}", quote(value))
-        }
-        _ => quote(word),
-    };
-    argv.iter().map(word).collect::<Vec<_>>().join(" ")
+    let mut line = String::new();
+    for (i, word) in argv.iter().enumerate() {
+        // After `--token`, all of the word is the value.
+        let value = i > 0 && {
+            let pair = format!("{} x", quote(argv[i - 1]));
+            redact::text(&pair) != pair
+        };
+        line += if i > 0 { " " } else { "" };
+        line += &match word.split_once('=') {
+            // `--token="a b"`
+            Some((name, rest)) if !value && !name.is_empty() && quote(name) == name => {
+                format!("{name}={}", quote(rest))
+            }
+            _ => quote(word),
+        };
+    }
+    line
 }
 
 /// Whether an output names a session, as the one of a launched agent does.
@@ -850,6 +859,18 @@ fn arguments_without_a_shell_are_masked_whole() {
         &["deploy", "--token", "a hid'den \"hidden\" \\"],
         &["deploy", "--token=a hidden;hidden"],
         &["deploy", "--token=a'hidden"],
+        &["deploy", "--token", "a=b hidden"],
+        &["deploy", "--token", "a=b,hidden;hidden'hidden"],
+        &["deploy", "--token=a,hidden"],
+        &[
+            "deploy",
+            "--password",
+            "a=b=c hidden",
+            "--token",
+            "--hidden hidden",
+        ],
+        &["send", "Authorization:", "a=b hidden"],
+        &["docker", "run", "-e", "API_KEY=a'hidden hidden", "image"],
         &["env", "API_KEY=a'hidden hidden", "deploy"],
         &[
             "curl",

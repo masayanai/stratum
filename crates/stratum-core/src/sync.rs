@@ -227,7 +227,7 @@ impl Plan {
         // Codex restores a log to continue it. What the compressed form holds is older.
         if let Some(plain) = self.source.strip_suffix(".zst") {
             ensure!(
-                !Path::new(plain).exists(),
+                !std::fs::symlink_metadata(plain).is_ok_and(|file| file.is_file()),
                 "uncompressed log appeared, retry on next sync"
             );
         }

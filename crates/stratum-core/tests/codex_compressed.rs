@@ -341,6 +341,14 @@ fn while_both_forms_exist_only_the_uncompressed_one_counts() -> Result<()> {
         home.rows("SELECT source_path FROM sessions")?,
         [name(&compressed(&log))]
     );
+    // Only a file can take its place.
+    fs::create_dir(&log)?;
+    fs::write(
+        compressed(&log),
+        zstd::encode_all((meta(PARENT) + &user("again")).as_bytes(), 3)?,
+    )?;
+    home.clean_sync();
+    assert_eq!(home.rows("SELECT title FROM sessions")?, ["again"]);
     // Files with other endings are never read.
     for name in ["a.jsonl.zst.tmp", "a.zst", "a.jsonl.gz"] {
         fs::write(log.with_file_name(format!("rollout-{name}")), b"x")?;
