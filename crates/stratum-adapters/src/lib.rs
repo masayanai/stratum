@@ -94,29 +94,10 @@ fn read_log(
     offset: u64,
     limit: u64,
     previous: &[SessionSummary],
-    record: impl FnMut(&mut Option<ParsedSession>, Value),
+    mut record: impl FnMut(&mut Option<ParsedSession>, Value),
 ) -> Result<ParseBatch> {
     let mut input = BufReader::new(open_log(path)?);
     input.seek(SeekFrom::Start(offset))?;
-    read_records(input, offset, limit, previous, record)
-}
-
-fn open_log(path: &Path) -> Result<File> {
-    ensure!(
-        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
-        "unsafe session file"
-    );
-    Ok(File::open(path)?)
-}
-
-/// Reads records from `input`, which starts at `offset`.
-fn read_records(
-    input: impl BufRead,
-    offset: u64,
-    limit: u64,
-    previous: &[SessionSummary],
-    mut record: impl FnMut(&mut Option<ParsedSession>, Value),
-) -> Result<ParseBatch> {
     let mut session = previous.first().cloned().map(ParsedSession::new);
     let next_offset = read_complete_lines(input, offset, limit, |_, line| {
         // Where records have a length limit, their decoded size has one too.
@@ -133,6 +114,14 @@ fn read_records(
         sessions: session.into_iter().collect(),
         next_offset,
     })
+}
+
+fn open_log(path: &Path) -> Result<File> {
+    ensure!(
+        !redact::is_sensitive(path) && fs::symlink_metadata(path)?.is_file(),
+        "unsafe session file"
+    );
+    Ok(File::open(path)?)
 }
 
 // Live JSONL writers may stop anywhere, including partway through a UTF-8 character.

@@ -224,6 +224,13 @@ impl Plan {
             Stamp::read(Path::new(&self.source))? == self.stamp,
             "source changed before commit, retry on next sync"
         );
+        // Codex restores a log to continue it. What the compressed form holds is older.
+        if let Some(plain) = self.source.strip_suffix(".zst") {
+            ensure!(
+                !Path::new(plain).exists(),
+                "uncompressed log appeared, retry on next sync"
+            );
+        }
         Ok(())
     }
 

@@ -3031,7 +3031,6 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
- "shell-words",
  "stratum-types",
  "tempfile",
  "time",

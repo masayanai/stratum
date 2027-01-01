@@ -1,5 +1,9 @@
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use regex::Regex;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::LazyLock,
+};
 
 const COMPRESSED: &str = ".jsonl.zst";
 
@@ -153,11 +157,21 @@ impl Codex {
             return read_log(path, offset, u64::MAX, previous, record);
         }
         ensure!(offset == 0, "compressed logs restart at byte zero");
-        let limit = hf_dataset::MAX_RECORD_BYTES as u64;
-        let mut batch = read_records(open(path)?, 0, limit, previous, &mut record)?;
-        // The cursor counts bytes of the file, and these are decoded ones.
-        batch.next_offset = 0;
-        Ok(batch)
+        let mut session = None;
+        read_complete_lines(open(path)?, 0, u64::MAX, |_, line| {
+            // JSON can take up far more memory than its text. Leaving out one record
+            // could remove what the index knows from the uncompressed log.
+            ensure!(hf_dataset::fits_json_budget(line), TooLarge);
+            if let Ok(row) = serde_json::from_slice(line) {
+                record(&mut session, row);
+            }
+            Ok(())
+        })?;
+        Ok(ParseBatch {
+            sessions: session.into_iter().collect(),
+            // The cursor counts bytes of the file, and these were decoded ones.
+            next_offset: 0,
+        })
     }
 }
 
@@ -293,6 +307,42 @@ fn is_shell(program: &str) -> bool {
     matches!(name, "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell")
 }
 
+/// Writes arguments as one command, so that masking sees an option together with its
+/// value. It reads a value in double quotes to the end. Other forms can come in pieces.
+fn command_line(argv: &[&str]) -> String {
+    fn quote(text: &str) -> String {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c);
+        if !text.is_empty() && text.chars().all(plain) {
+            return text.into();
+        }
+        let mut quoted = String::from('"');
+        for c in text.chars() {
+            if matches!(c, '"' | '\\' | '$' | '`') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted + "\""
+    }
+    let word = |word: &&str| match word.split_once('=') {
+        // `--token="a b"`
+        Some((name, value)) if !name.is_empty() && quote(name) == name => {
+            format!("{name}={}", quote(value))
+        }
+        _ => quote(word),
+    };
+    argv.iter().map(word).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether an output names a session, as the one of a launched agent does.
+fn names_session(output: &str) -> bool {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:session|thread)[_ -]?id[\\"']*\s*[:=]\s*[\\"']*[0-9a-f]{8}-"#)
+            .unwrap()
+    });
+    LABEL.is_match(output)
+}
+
 /// Adds a command that a script ran, as a call with a result.
 fn own_command(session: &mut ParsedSession, ts: Option<i64>, p: &Value, inherited: bool) {
     let item = &p["item"];
@@ -303,21 +353,22 @@ fn own_command(session: &mut ParsedSession, ts: Option<i64>, p: &Value, inherite
         .unwrap_or_default();
     let command = match argv[..] {
         [shell, .., "-c" | "-lc" | "-Command", script] if is_shell(shell) => script.to_owned(),
-        // As one text, so that masking sees an option together with its value.
-        _ => shell_words::join(&argv),
+        _ => command_line(&argv),
     };
     let arguments = serde_json::json!({"cmd": command, "workdir": item["cwd"]});
     let mut call = tool_call(id, &"exec_command".into(), &arguments);
-    if inherited {
+    // A declined command never ran.
+    if inherited || item["status"] == "declined" {
         disown(&mut call);
     }
     let failed = item["status"] != "completed";
-    // The output is part of what the script returned. Repeat it only for a command that
-    // may have started an agent, since it can name the session of that agent.
+    // The script normally returns the output too. Repeat it only for a command that may
+    // have started an agent, or that names a session, such as one that reads its log.
     let found = ShellCommand::from_text(&command, None);
     let starts = !found.launches.is_empty() || !found.scripts.is_empty();
-    let output = match failed || starts {
-        true => item["aggregated_output"].as_str().unwrap_or_default(),
+    let output = item["aggregated_output"].as_str().unwrap_or_default();
+    let output = match failed || starts || names_session(output) {
+        true => output,
         false => "",
     };
     let result = util::tool_result(
@@ -338,7 +389,7 @@ fn own_command(session: &mut ParsedSession, ts: Option<i64>, p: &Value, inherite
     push(session, ts, result);
 }
 
-/// The parent made this call, and its own log records what it started.
+/// This call started nothing. In copied history, the log of the parent records it.
 fn disown(call: &mut EventKind) {
     if let EventKind::ToolCall {
         category,
@@ -696,6 +747,18 @@ fn commands_of_a_script_are_calls_with_their_own_times() -> Result<()> {
                 serde_json::json!(["ssh", "-c", "two words", "--token", "hidden"]),
             ),
         ),
+        row(6, 9, "event_msg", {
+            let mut declined = item("declined", serde_json::json!(["bash", "-lc", launch]));
+            declined["item"]["status"] = "declined".into();
+            declined["item"]["exit_code"] = (-1).into();
+            declined
+        }),
+        row(7, 9, "event_msg", {
+            let mut later = item("later", serde_json::json!(["bash", "-lc", "tail run.log"]));
+            later["item"]["aggregated_output"] =
+                "session id: 00000000-0000-4000-8000-00000000000a".into();
+            later
+        }),
     ];
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("rollout-script.jsonl");
@@ -762,14 +825,62 @@ fn commands_of_a_script_are_calls_with_their_own_times() -> Result<()> {
             (
                 "argv",
                 Shell,
-                Some("ssh -c 'two words' --token [REDACTED]"),
+                Some("ssh -c \"two words\" --token [REDACTED]"),
                 None,
                 ""
+            ),
+            ("declined", Other, Some(launch), None, "none"),
+            (
+                "later",
+                Shell,
+                Some("tail run.log"),
+                None,
+                "session id: 00000000-0000-4000-8000-00000000000a"
             ),
         ]
     );
     assert_eq!(session.summary.subagent_count, 1);
     Ok(())
+}
+
+#[test]
+fn arguments_without_a_shell_are_masked_whole() {
+    for argv in [
+        &["deploy", "--token", "hid'den"][..],
+        &["deploy", "--token", "a hid'den \"hidden\" \\"],
+        &["deploy", "--token=a hidden;hidden"],
+        &["deploy", "--token=a'hidden"],
+        &["env", "API_KEY=a'hidden hidden", "deploy"],
+        &[
+            "curl",
+            "-b",
+            "sid=a'hidden; other=hidden",
+            "https://example.com",
+        ],
+        &["curl", "-H", "Cookie: sid=a'hidden; other=hidden"],
+    ] {
+        let line = command_line(argv);
+        assert_eq!(shell_words_of(&line), argv, "{line}");
+        let masked = redact::text(&line);
+        assert!(!masked.contains("hid"), "{masked}");
+    }
+    assert_eq!(command_line(&["a", "", "b/c-d=1"]), "a \"\" b/c-d=1");
+}
+
+/// Splits what `command_line` writes.
+#[cfg(test)]
+fn shell_words_of(line: &str) -> Vec<String> {
+    let (mut words, mut quoted) = (vec![String::new()], false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => words.last_mut().unwrap().extend(chars.next()),
+            ' ' if !quoted => words.push(String::new()),
+            _ => words.last_mut().unwrap().push(c),
+        }
+    }
+    words
 }
 
 #[test]

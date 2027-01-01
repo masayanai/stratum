@@ -11,7 +11,7 @@ use std::{
 };
 use stratum_adapters::{claude_code::ClaudeCode, codex::Codex};
 use stratum_core::Store;
-use stratum_types::{HarnessAdapter, HarnessKind, SyncReport};
+use stratum_types::{HarnessAdapter, HarnessKind, ParseBatch, SessionSummary, SyncReport};
 
 const PARENT: &str = "00000000-0000-4000-8000-00000000000a";
 const CHILD: &str = "00000000-0000-4000-8000-00000000000b";
@@ -37,8 +37,8 @@ impl Home {
     }
 
     fn log(&self, name: &str) -> PathBuf {
-        let name = format!("sessions/2026/rollout-{name}.jsonl");
-        self.codex().join(name)
+        let name = format!("rollout-{name}.jsonl");
+        self.codex().join("sessions").join("2026").join(name)
     }
 
     fn sync(&mut self) -> SyncReport {
@@ -182,6 +182,82 @@ fn logs_over_the_limit_are_counted_and_skipped_while_the_sync_goes_on() -> Resul
     }
     let titles = home.rows("SELECT title FROM sessions ORDER BY 1")?;
     assert_eq!(titles, ["kept", "new", "other"]);
+    Ok(())
+}
+
+#[test]
+fn a_record_that_the_index_holds_is_never_dropped_by_compression() -> Result<()> {
+    let mut home = Home::new()?;
+    let compress = |log: &Path| -> Result<()> {
+        let mut packed = zstd::encode_all(&fs::read(log)?[..], 3)?;
+        // A frame that decoders skip keeps the log below the ratio.
+        packed.extend(0x184D_2A50_u32.to_le_bytes());
+        packed.extend(300_000_u32.to_le_bytes());
+        packed.extend([0; 300_000]);
+        fs::write(compressed(log), packed)?;
+        Ok(fs::remove_file(log)?)
+    };
+    // Long text is fine.
+    let text = "x".repeat(17 << 20) + " end";
+    let output = json!({"type": "function_call_output", "call_id": "a", "output": text});
+    let long = row(2, "response_item", output);
+    fs::write(home.log("a"), meta(PARENT) + &user("kept") + &long)?;
+    home.clean_sync();
+    let events = "SELECT event_index || preview FROM events ORDER BY event_index";
+    let before = home.rows(events)?;
+    assert_eq!(before.len(), 2);
+    compress(&home.log("a"))?;
+    home.clean_sync();
+    assert_eq!(home.rows(events)?, before);
+
+    // A record with too many values would need gigabytes. The whole log is skipped.
+    let many = format!("{{\"a\":[{}0]}}\n", "0,".repeat(3_000_000));
+    fs::write(home.log("a"), meta(PARENT) + &user("kept") + &many)?;
+    compress(&home.log("a"))?;
+    assert_eq!(home.sync().too_large, 1);
+    assert_eq!(home.rows(events)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_scan_of_the_compressed_log_never_replaces_the_restored_one() -> Result<()> {
+    /// Restores the log between reading and storing the compressed form.
+    struct Slow(Codex, PathBuf, String);
+    impl HarnessAdapter for Slow {
+        fn harness(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+        fn discover(&self) -> Result<Vec<PathBuf>> {
+            self.0.discover()
+        }
+        fn parse(
+            &self,
+            path: &Path,
+            offset: u64,
+            previous: &[SessionSummary],
+        ) -> Result<ParseBatch> {
+            let batch = self.0.parse(path, offset, previous)?;
+            fs::write(&self.1, &self.2)?;
+            Ok(batch)
+        }
+    }
+    let mut home = Home::new()?;
+    let log = home.log("a");
+    fs::write(&log, meta(PARENT) + &user("old"))?;
+    compress(&log)?;
+    let slow = Slow(
+        Codex(home.codex()),
+        log.clone(),
+        meta(PARENT) + &user("new"),
+    );
+    let result = home.store.sync_file(&slow, &compressed(&log), false);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("retry on next sync"));
+    assert!(home.rows("SELECT title FROM sessions")?.is_empty());
+    home.clean_sync();
+    assert_eq!(home.rows("SELECT title FROM sessions")?, ["new"]);
     Ok(())
 }
 
@@ -364,7 +440,9 @@ fn sessions_keep_their_links_and_stay_single_when_their_logs_are_compressed() ->
 #[test]
 fn the_watcher_follows_a_log_into_its_compressed_form() -> Result<()> {
     let home = Home::new()?;
-    let (log, root) = (home.log("a"), home.codex());
+    // Events name files without symbolic links.
+    let root = home.codex().canonicalize()?;
+    let log = root.join("sessions").join("2026").join("rollout-a.jsonl");
     fs::write(&log, meta(PARENT) + &user("first"))?;
     let Home { dir, mut store } = home;
     store.sync_file(&Codex(root.clone()), &log, false)?;

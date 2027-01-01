@@ -55,20 +55,14 @@ pub struct ParseBatch {
     pub next_offset: u64,
 }
 
-/// A compressed log that decodes to more than an adapter accepts. The index skips and
-/// counts it, and keeps what it already holds of that session.
+/// A compressed log that decodes to more than an adapter accepts, in bytes or in JSON
+/// values. The index skips and counts it, and keeps what it already holds of that session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooLarge {
-    pub limit: u64,
-}
+pub struct TooLarge;
 
 impl std::fmt::Display for TooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "skipped, as it decodes to more than {} bytes",
-            self.limit
-        )
+        f.write_str("skipped, as it decodes to more data than allowed")
     }
 }
 

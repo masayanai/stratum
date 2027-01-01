@@ -29,7 +29,6 @@ pub(crate) fn open(file: File) -> Result<impl BufRead> {
         Bounded {
             input: decoder,
             left: limit,
-            limit,
         },
     ))
 }
@@ -38,7 +37,6 @@ pub(crate) fn open(file: File) -> Result<impl BufRead> {
 struct Bounded<R> {
     input: R,
     left: u64,
-    limit: u64,
 }
 
 impl<R: Read> Read for Bounded<R> {
@@ -48,7 +46,7 @@ impl<R: Read> Read for Bounded<R> {
         let read = self.input.read(&mut buf[..most])?;
         match self.left.checked_sub(read as u64) {
             Some(left) => self.left = left,
-            None => return Err(io::Error::other(TooLarge { limit: self.limit })),
+            None => return Err(io::Error::other(TooLarge)),
         }
         Ok(read)
     }
@@ -74,7 +72,6 @@ mod tests {
             let mut input = Bounded {
                 input: &[7_u8; 10][..],
                 left,
-                limit: left,
             };
             (input.read_to_end(&mut out).is_ok(), out.len())
         };
