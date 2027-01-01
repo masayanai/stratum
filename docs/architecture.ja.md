@@ -14,7 +14,7 @@ stratum/
 │   ├── stratum-types/      # 共有軌跡モデル、各種トレイト（IPC、分析、取り込み）、パス正規化、シェル起動検出
 │   ├── stratum-adapters/   # 6 ハーネスのアダプタ、Hugging Face データセット入出力、機密情報伏字化
 │   ├── stratum-analytics/  # 純 Rust 製の認知フェーズ分類、異常検出、MinHash/TF-IDF 類似度、PAM クラスタリング、要約生成
-│   ├── stratum-core/       # SQLite WAL v13 ストア、トライグラム FTS5 検索、有界並列同期、ライブ監視、系譜解決
+│   ├── stratum-core/       # SQLite WAL v14 ストア、トライグラム FTS5 検索、有界並列同期、ライブ監視、系譜解決
 │   └── stratum-cli/        # 認証付きループバック RPC クライアント、JSON、JSONL、表形式の出力
 ├── src-tauri/              # Tauri v2 デスクトップバイナリ（13 個の非同期 IPC コマンド、CLI ブリッジ、ウィンドウおよびイベント制御）
 ├── ui/                     # React 19、TypeScript、Vite、@tanstack/react-virtual によるフロントエンド
@@ -28,11 +28,11 @@ stratum/
 | `stratum-types` | `serde`、`serde_json`、`anyhow`、`shell-words` | 通信用の共有型（`SessionSummary`、`TrajectoryEvent`、`LineageEdge`、`SessionFilter`、`SessionProfile`）、`HarnessAdapter` と `Analytics` トレイト、OS 横断のパス関数（`home_dir`、`project_key`、`normalize_cwd`）、非実行型の `SpawnHint::from_shell`。 |
 | `stratum-adapters` | `stratum-types`、`rusqlite`、`parquet`、`parquet-format-safe`、`zstd`、`flate2`、`regex`、`time`、`sha2`、`tempfile`、`libc`（Unix）、`windows-sys`（Windows） | 7 種のローカルハーネスに対する自動検出と解析、上限付き Hugging Face インポート、非公開一時ファイルを使う原子的エクスポート、`include_bytes!` によるサンプル同梱、v2 インポート識別子、索引化前およびエクスポート前の機密情報伏字化。 |
 | `stratum-analytics` | `stratum-types`（標準ライブラリのみ） | 7 段階の認知フェーズ分類、5 種類の行動異常検出、64 置換 MinHash と疎 TF-IDF コサイン類似度、メドイドクラスタリング、英語の要約文および音声読み上げ用テキストの生成。 |
-| `stratum-core` | `stratum-types`、`stratum-adapters`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`libc`（Unix）、`winapi-util` と `windows-sys`（Windows） | スキーマ v13 への移行と旧 Hugging Face データのクリーンアップ、非公開索引と単一インスタンスロック、トライグラム FTS5 索引と短い語のフォールバック、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
+| `stratum-core` | `stratum-types`、`stratum-adapters`、`stratum-analytics`、`rusqlite`（同梱版）、`notify`、`regex`、`libc`（Unix）、`winapi-util` と `windows-sys`（Windows） | スキーマ v14 への移行と旧 Hugging Face データのクリーンアップ、非公開索引と単一インスタンスロック、トライグラム FTS5 索引と短い語のフォールバック、メモリ上限付き並列同期、OpenCode DB の増分同期、ファイル監視、系譜解決、事前計算プロファイルのバックフィル、各種クエリ実行。 |
 | `stratum-cli` | `stratum-types`、`clap`、`serde`、`serde_json`、`dirs`、`ureq` | 引数検証、非公開検出状態の確認、認証付きループバック RPC、デスクトップ側ローカル絶対パスへの変換、JSON、JSONL、表形式の出力、安定した終了コード。 |
 | `src-tauri`（`stratum`） | 上記 4 ライブラリクレート、`tauri` v2、`hyper`、`tokio`、`getrandom`、`subtle` | デスクトップアプリの起動処理、`AppState`（直列化した書き込み接続 `Arc<Mutex<Store>>` とリクエストごとの読み取り接続）、13 個の IPC ハンドラ、明示的に有効化する CLI ブリッジ、`stratum://session-updated` イベントの送出。 |
 
-## SQLite WAL スキーマ v13 とクエリエンジン
+## SQLite WAL スキーマ v14 とクエリエンジン
 
 `stratum-core` は同梱 SQLite 3.55.0 を用いて単一ファイルへ索引を格納する。移行テストでは実行時 SQLite が同梱ヘッダと一致することと、3.54.0 以降であることを検査する。接続設定では以下の PRAGMA を有効にする。
 
@@ -49,7 +49,7 @@ stratum/
 
 ### テーブルとビューの構成
 
-スキーマ v13 を構成するテーブルとビューは次の通りである。
+スキーマ v14 を構成するテーブルとビューは次の通りである。
 
 | オブジェクト | 役割 |
 | --- | --- |
@@ -68,7 +68,7 @@ stratum/
 | `masking` | この索引を開いた伏字化規則の版（`revision`）。規則の対象が広がると、スキーマのバージョンに関係なく、すべてのローカルログを一度だけ読み直す。元のログが既に存在しない行は、以前の内容のまま残る。 |
 | `hf_redactions` | スキーマ v6 のクリーンアップ待ち行列（`session_pk`、`old_id`、`new_id`）。事前検査ですべての移行先を予約する。未処理行がある間は読み取りを待たせ、伏字化したセッションのコミットが完了した行だけを削除する。 |
 
-### スキーマのインプレース移行（v0 から v13）
+### スキーマのインプレース移行（v0 から v14）
 
 `Store::open` は起動時に `IMMEDIATE` トランザクション内で古い索引を順次移行し、影響を受けないログの再解析を省く。
 
@@ -85,6 +85,7 @@ stratum/
 11. **v10 から v11**：これまで記録していなかったコマンドの失敗とターンの中断を検出するため、Codex のログを一度だけ読み直す。ログファイルが既に存在しないセッションは変更しない。
 12. **v11 から v12**：起動を行ったセッションが後から出力したセッション ID を保持する `printed` を追加し、該当するセッションのログを一度だけ読み直す。ログファイルが既に存在しないセッションは変更しない。
 13. **v12 から v13**：表示されたパスから圧縮後の Codex ログも見つけられるように `rollout_path` が末尾の `.zst` を無視するようにし、スクリプトが実行したコマンドを記録するため Codex のログを一度だけ読み直す。ログファイルが既に存在しないセッションは変更しない。
+14. **v13 から v14**：agent-harness の共通ランチャーに言及するセッションのログを一度だけ読み直す。テーブルは変更しない。
 
 このフォークの以前のビルドは、現在の v7 と v8 にあたる変更に 5 と 6 の番号を使っていた。そのため v5 以降の各ステップは、バージョン番号だけでなく、そのステップの結果が索引に既に存在するかどうかも確認する。以前のビルドの索引にはトライグラム検索と Hugging Face のクリーンアップを適用し、起動データはそのまま残す。
 
@@ -165,6 +166,8 @@ Stratum はシェルコマンドを一切実行せず、コマンド文字列と
    ヘルプやバージョンを表示するだけのコマンドは無視する。セッション指定のフラグは CLI ごとに解釈する。`-s` は `opencode run` ではセッション ID だが、`codex exec` ではサンドボックスの指定である。
 
    **ラッパー経由の起動**も検出する。別のコマンドに引数として渡された起動（`dispatch reviewer codex exec ...`）と、軌跡がヒアドキュメントまたはファイル書き込みツールで作成したシェルスクリプトによる起動が対象である。スクリプトから別のスクリプトへの呼び出しは 1 段まで辿る。スクリプトファイル自体は開かない。
+
+   agent-harness の共通ランチャーもラッパー経由の起動として扱う。コマンドまたはスクリプト内の、`--cli codex` か `--cli grok` と `--launch` を伴う `record_dispatch_grant.py`、およびシェル関数 `dispatch_worker ACTOR codex|grok BINARY ...` が対象である。ドライランと、CLI 名が変数でしか分からない場合は対象にしない。実行が終わると、ランチャーは `child-session: {"harness": ..., "session_id": ..., "cwd": ...}` を出力する。この ID はほかの出力された ID と同じ規則で使うが、同じ出力にある別のラベルより優先する。スクリプト呼び出しの出力に現れた場合は、ほかに手がかりがなくても、その呼び出しが起動したハーネスを示す。
 3. **出力からの識別子抽出と双方向解決**（`stratum-core/src/lineage.rs`）：記録済み呼び出しのツール結果から `agent_id`、`session_id`、`thread_id`、`rollout-*.jsonl` パスを抽出する。このパスは、ログが圧縮された後も一致する。すべてのコミットバッチで親子双方向の再解決を次の優先順で実行する。
    - **完全一致（一致度 `1.0`）**：抽出した識別子または正規化パスが、対象ハーネスのローカルセッションの `native_id`、`source_path`、`rollout_path` のいずれかに一致する。出力に表示されただけの識別子は、呼び出しの 5 秒より前に開始したセッションには結び付けない。セッションを再開するコマンド（`codex exec resume`、`claude --resume`）は対象外とする。
    - **Claude Code の `fork-context-ref`（一致度 `1.0`）**：親セッション ID と起動元 `Agent` または `Task` メッセージ UUID に一意に一致する子セッションを結ぶ。

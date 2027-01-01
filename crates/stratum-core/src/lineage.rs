@@ -18,15 +18,39 @@ static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"((?:[a-zA-Z]:)?[\\/][^\s"']*[\\/]rollout-[^\s"']+\.jsonl)"#).unwrap()
 });
 
-/// The only session that a result names with a label such as `session_id:`. A
-/// result with several IDs is a list of sessions, not the report of a child.
-fn printed_session(output: &str) -> Option<String> {
-    let mut ids = SESSION_ID
+// The line that the shared launcher of agent-harness prints when a run ends. Output
+// that is JSON itself has escaped quotes.
+static CHILD_SESSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\bchild-session: \{\\*"harness\\*": \\*"([a-z-]+)\\*", \\*"session_id\\*": \\*"([0-9A-Za-z-]+)\\*""#,
+    )
+    .unwrap()
+});
+
+/// The harness and the ID of each child that the shared launcher reports.
+fn reported_children(output: &str) -> impl Iterator<Item = (&str, &str)> {
+    CHILD_SESSION
         .captures_iter(output)
-        .map(|found| found[1].trim_end_matches(['.', ':']).to_owned())
-        .filter(|id| is_uuid(id));
-    let first = ids.next()?;
-    ids.all(|id| id == first).then_some(first)
+        .map(|found| found.extract())
+        .map(|(_, [harness, id])| (harness, id))
+        .filter(|(_, id)| is_uuid(id))
+}
+
+/// The only session that a result names with a label such as `session_id:`. A
+/// result with several IDs is a list of sessions, not the report of a child. What
+/// the launcher reports counts before any other label, such as one in a child's answer.
+fn printed_session(output: &str) -> Option<String> {
+    fn only(mut ids: impl Iterator<Item = String>) -> Option<String> {
+        let first = ids.next()?;
+        ids.all(|id| id == first).then_some(first)
+    }
+    if reported_children(output).next().is_some() {
+        return only(reported_children(output).map(|(_, id)| id.to_owned()));
+    }
+    let labels = SESSION_ID
+        .captures_iter(output)
+        .map(|found| found[1].trim_end_matches(['.', ':']).to_owned());
+    only(labels.filter(|id| is_uuid(id)))
 }
 
 /// Remember an ID that a call prints after an earlier one launched something.
@@ -137,6 +161,9 @@ pub(crate) fn record(
             else {
                 return Ok(false);
             };
+            if let Some((harness, _)) = reported_children(out).next().filter(|_| !native) {
+                wrappers::record_report(tx, &s.id, call_id, harness)?;
+            }
             let agent = payload.raw.as_ref().and_then(|r| r["agentId"].as_str());
             let agent = agent.filter(|_| native);
             let failed = native
@@ -151,7 +178,8 @@ pub(crate) fn record(
                 if failed {
                     return None;
                 }
-                let id = SESSION_ID.captures(out).map(|c| c[1].to_owned());
+                let child = reported_children(out).next().map(|(_, id)| id.to_owned());
+                let id = child.or_else(|| SESSION_ID.captures(out).map(|c| c[1].to_owned()));
                 id.or_else(|| ROLLOUT.captures(out).map(|c| project_key(&c[1])))
             });
             // Claude and Grok report the ID of every child they start. An error

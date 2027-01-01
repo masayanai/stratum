@@ -534,3 +534,167 @@ fn deleting_the_linked_child_frees_the_call_for_another() -> Result<()> {
     assert_eq!(store.get_lineage_tree("codex:second")?.edges.len(), 1);
     Ok(())
 }
+
+/// A script as agent-harness users write it, and what its launcher prints at the end.
+const SHARED: &str = "J=~/jobs/one; cd $J/wt-review2 || exit 1\nMODE=--launch; [ -n \"${DRY:-}\" ] && MODE=--dry-run\nGROK_CLAUDE_HOOKS_ENABLED=0 python3 scripts/harness_launcher.py run record_dispatch_grant.py -- --policy p.toml \\\n  --actor worker-reviewer --cli codex --binary codex --model tiny $MODE --argv-json \"$ARGV\" < /dev/null\n";
+
+fn id(n: u8) -> String {
+    format!("00000000-0000-4000-8000-0000000000{n:02x}")
+}
+
+fn report(id: &str) -> String {
+    let id = json!(id);
+    format!(r#"child-session: {{"harness": "codex", "session_id": {id}, "cwd": "/repo"}}"#)
+}
+
+fn edges(sessions: &[ParsedSession], child: &str) -> Result<Vec<(String, u32, f32)>> {
+    let mut store = Store::open(":memory:")?;
+    store.upsert_sessions(sessions)?;
+    let tree = store.get_lineage_tree(&format!("codex:{child}"))?;
+    let edges = tree
+        .edges
+        .into_iter()
+        .filter(|e| e.child_session_id == format!("codex:{child}"));
+    Ok(edges
+        .map(|e| (e.parent_session_id, e.parent_event_index, e.confidence))
+        .collect())
+}
+
+#[test]
+fn scripts_that_use_the_shared_launcher_link_by_time_or_by_its_report() -> Result<()> {
+    let review = child(&id(1), 2 * HOUR + 4000, "jobs/one/wt-review2");
+    let start = || {
+        let mut lead = parent("lead");
+        write(&mut lead, HOUR, "/x/run-c2.sh", SHARED);
+        call(
+            &mut lead,
+            2 * HOUR,
+            "bash ~/jobs/one/run-c2.sh > run.log 2>&1",
+        );
+        lead
+    };
+    // Without an ID, only the time and the project speak for it.
+    let quiet = start();
+    links(&[quiet.clone(), review.clone()])?;
+    assert_eq!(
+        edges(&[quiet, review.clone()], &id(1))?,
+        [("claude:lead".into(), 1, 0.6)]
+    );
+
+    let mut direct = start();
+    printed(
+        &mut direct,
+        2 * HOUR + 9000,
+        &format!("exit=0\n{}\n", report(&id(1))),
+    );
+    links(&[direct.clone(), review.clone()])?;
+    assert_eq!(
+        edges(&[direct, review.clone()], &id(1))?,
+        [("claude:lead".into(), 1, 1.0)]
+    );
+
+    // In the background, a later call prints it. The child's answer can name others.
+    let mut background = start();
+    printed(&mut background, 2 * HOUR + 9000, "started");
+    call(&mut background, 3 * HOUR, "cat run.log");
+    let log = format!("session_id: {}\n{}\n", id(7), report(&id(1)));
+    printed(&mut background, 3 * HOUR, &log);
+    links(&[background.clone(), review.clone()])?;
+    assert_eq!(
+        edges(&[background, review], &id(1))?,
+        [("claude:lead".into(), 1, 0.95)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_report_shows_what_an_unknown_script_started_but_never_an_older_session() -> Result<()> {
+    let run = |at: i64, output: &str| {
+        let mut lead = parent("lead");
+        call(&mut lead, at, "bash ~/elsewhere/tools/unknown.sh");
+        printed(&mut lead, at + 9000, output);
+        lead
+    };
+    let review = child(&id(1), 2 * HOUR + 4000, "jobs/one/wt");
+    for output in [
+        report(&id(1)),
+        // A tool that returns JSON escapes the quotes.
+        json!({ "stdout": report(&id(1)) }).to_string(),
+    ] {
+        let lead = run(2 * HOUR, &output);
+        links(&[lead.clone(), review.clone()])?;
+        let found = edges(&[lead, review.clone()], &id(1))?;
+        assert_eq!(found, [("claude:lead".into(), 0, 1.0)], "{output}");
+    }
+    for (at, output) in [
+        // An old log that a script prints, and the same ID without the report.
+        (4 * HOUR, report(&id(1))),
+        (2 * HOUR, format!("session_id: {}", id(1))),
+        // A harness that this index does not link this way.
+        (2 * HOUR, report(&id(1)).replace("codex", "cursor-agent")),
+        (2 * HOUR, report("019b1c2d-…")),
+    ] {
+        let lead = run(at, &output);
+        assert_eq!(edges(&[lead, review.clone()], &id(1))?, [], "{output}");
+    }
+    // Two sessions ran something and printed the report. Neither is certain.
+    let one = run(2 * HOUR, &report(&id(1)));
+    let mut two = one.clone();
+    two.summary.id = "claude:two".into();
+    two.summary.native_id = "two".into();
+    two.summary.source_path = "/logs/two.jsonl".into();
+    assert_eq!(edges(&[one, two, review], &id(1))?, []);
+    Ok(())
+}
+
+#[test]
+fn a_codex_script_command_with_the_launcher_links_its_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("sessions");
+    fs::create_dir(&root)?;
+    let row = |second: u32, kind: &str, payload: serde_json::Value| {
+        json!({"timestamp": format!("2026-12-20T00:00:{second:02}Z"), "type": kind, "payload": payload})
+            .to_string()
+            + "\n"
+    };
+    let launch =
+        "dispatch_worker worker-reviewer codex codex exec --sandbox read-only - < brief.md";
+    let lead = [
+        row(
+            0,
+            "session_meta",
+            json!({"id": id(1), "cwd": home("projects/app")}),
+        ),
+        row(
+            1,
+            "response_item",
+            json!({"type": "custom_tool_call", "name": "exec",
+            "call_id": "script", "input": "await eval(load(\"go\"))"}),
+        ),
+        row(
+            30,
+            "event_msg",
+            json!({"type": "item_completed", "started_at_ms": 1_797_724_801_000_i64,
+            "item": {"type": "CommandExecution", "id": "run", "status": "completed",
+                "exit_code": 0, "command": ["/bin/bash", "-lc", launch], "cwd": home("projects/app"),
+                "aggregated_output": report(&id(2))}}),
+        ),
+    ];
+    // The coordinator is old enough to be compressed.
+    let lead = zstd::encode_all(lead.concat().as_bytes(), 3)?;
+    fs::write(root.join("rollout-lead.jsonl.zst"), lead)?;
+    let meta = json!({"id": id(2), "cwd": "/elsewhere"});
+    fs::write(
+        root.join("rollout-child.jsonl"),
+        row(3, "session_meta", meta),
+    )?;
+    let mut store = Store::open(":memory:")?;
+    let adapters: [Box<dyn HarnessAdapter>; 1] = [Box::new(Codex(dir.path().into()))];
+    let report = store.discover_and_sync(&adapters, false, |_| {});
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let tree = store.get_lineage_tree(&format!("codex:{}", id(2)))?;
+    assert_eq!(tree.edges.len(), 1);
+    assert_eq!(tree.edges[0].parent_session_id, format!("codex:{}", id(1)));
+    assert_eq!(tree.edges[0].confidence, 1.0);
+    Ok(())
+}
