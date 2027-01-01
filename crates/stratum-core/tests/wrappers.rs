@@ -670,6 +670,17 @@ fn a_report_that_does_not_fit_the_launch_is_no_evidence() -> Result<()> {
         let both = run(&format!("session_id: {}\n{}", id(1), grok(&id(7))));
         assert_eq!(links(&both)?, [link("lead", 0, &id(1))], "{command}");
         assert_eq!(edges(&both, &id(1))?, [("claude:lead".into(), 0, 1.0)]);
+        // A report that gives the child's own ID to another harness is no evidence
+        // either, also when a later call prints it.
+        assert_eq!(links(&run(&grok(&id(1))))?, [], "{command}");
+        let mut later = run("started");
+        call(&mut later[0], 2 * HOUR + 20_000, "cat run.log");
+        printed(&mut later[0], 2 * HOUR + 21_000, &grok(&id(1)));
+        assert_eq!(links(&later)?, [], "{command}");
+        // Another label next to it still counts.
+        let log = format!("session_id: {}\n{}", id(1), grok(&id(7)));
+        printed(&mut later[0], 2 * HOUR + 22_000, &log);
+        assert_eq!(edges(&later, &id(1))?, [("claude:lead".into(), 0, 0.95)]);
         // On its own, it says nothing. Neither do the reports of two children.
         for output in [
             grok(&id(7)),

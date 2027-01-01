@@ -22,6 +22,7 @@ parquet.workspace = true
 zstd.workspace = true
 # Exercise the binary ACE layouts and authorization policy on all CI hosts.
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

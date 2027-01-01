@@ -212,18 +212,19 @@ All redaction logic lives in `crates/stratum-adapters/src/redact.rs` and runs be
   - Objects with `"type": "api-request-blob"` have `"message"` removed.
   - Keys starting with `session_owner.` or matching `api_request_route.credential`, `api_request_blob.message`, `credential`, `credentialid`/`credential_id`, `authorization`, `signature`, or the secret regex are removed.
 - **Masked values (`[REDACTED]`)**:
-  - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `password`, `passwd`, `private_key`, or ending with `_api_key`, `_token`, `_password`, `_secret`, `_secret_access_key`, `cookie`, `cookies` are replaced with `"[REDACTED]"`.
+  - Keys matching `apikey`, `api_key`, `token`, `authtoken`, `accesstoken`, `refreshtoken`, `secret`, `secret_key`, `secretkey`, `clientsecret`, `sshpass`, `mysql_pwd`, `private_key`, or ending with `_api_key`, `_token`, `_secret`, `_secret_access_key`, `_mysql_pwd`, `cookie`, `cookies`, `password`, `passwd` are replaced with `"[REDACTED]"`.
 - **Nested JSON strings**: String values beginning with `{`, `[`, or `"` (such as stringified tool arguments) are parsed, sanitized recursively, and re-serialized so escaped secrets inside JSON strings are masked cleanly without breaking JSON syntax. Nested decoding obeys the depth and per-string structural budgets in the limits table; a string that exceeds either boundary becomes `[REDACTED]` rather than being decoded without a bound.
 
 ### Inline Text Redaction (`redact::text`)
 
-The compiled regex (`SECRETS`) masks the following patterns while preserving assignment key names and CLI flags:
+Regular expressions and a reader for shell words (`redact/shell.rs`) mask the following patterns while preserving assignment key names and CLI flags:
 
-- Environment/config assignments and CLI flags: `<prefix>_api_key`, `token` (`access_`/`refresh_`/`auth_`/`private_`), `password`/`passwd`, `secret`/`secret_key`/`secret_access_key`, `credential`/`credential_id`, `authorization` followed by `:` or `=`, and `--api-key`, `--password`, `--token`, `--secret`.
+- Environment/config assignments and CLI flags: `<prefix>_api_key`, `token` (`access_`/`refresh_`/`auth_`/`private_`), names ending in `password`/`passwd` (such as `PGPASSWORD`), `SSHPASS`, `MYSQL_PWD`, `secret`/`secret_key`/`secret_access_key`, `credential`/`credential_id`, `authorization` followed by `:` or `=`, and `--api-key`, `--password`, `--token`, `--secret`. The value is masked through the end of its shell word, across escaped spaces, joined quotes, `$'..'` strings and the escaped quotes of JSON inside other text.
+- Password arguments: `sshpass -p`, `-pVALUE` of `mysql`, `mariadb` and their tools, and `-u`/`-U`/`--user`/`--proxy-user` of `curl` when the value has a colon.
 - `Bearer <token>` headers.
 - Cookies: every pair of a `Cookie` or `Set-Cookie` header, values assigned to names ending in `cookie`, the values of `--cookie` and of curl's `-b name=value`, and recorded headers with `"name": "Cookie"`. In curl commands, the value is masked through the end of its shell word, across escaped spaces, line breaks, joined quotes and `$'..'` strings.
 - Credentials in URLs: `user:password@` for any scheme, and `token@` for `http` and `https`. The scheme and host are kept.
-- Common token prefixes: `xai-`, `sk-`, `rk-`, `key-`, `glpat-`, `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA[A-Z0-9]{16}`, `AIza...`, and three-segment JWTs (`eyJ...`).
+- Common token prefixes: `xai-`, `sk-`, `rk-`, `key-`, `glpat-`, `hf_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA[A-Z0-9]{16}`, `AIza...`, and three-segment JWTs (`eyJ...`), also directly after an escape such as `\n` or `%3D`.
 - Multi-line PEM blocks (`-----BEGIN ... PRIVATE KEY-----` through `-----END ... PRIVATE KEY-----`). If a key continues in the next content blocks of the same output, everything there is masked through its end. A JSON block that holds part of such a key is masked completely.
 
 ### Export Home-Path Scrubbing (`redact::export`)
