@@ -163,39 +163,15 @@ fn embedded_nul_preserves_literal_matches_positions_and_pages() -> Result<()> {
 }
 
 #[test]
-fn nul_snippet_centers_folded_match_after_sentence_start() -> Result<()> {
+fn snippets_reach_a_folded_match_after_a_nul() -> Result<()> {
     let mut store = Store::open(":memory:")?;
-    // FTS5 can start a snippet at the second x and truncate it at the NUL.
+    // FTS5 can start a snippet at the second x. A NUL would truncate it there.
     let body = format!("x{}. x\0café{}", "前🌏".repeat(600), "後".repeat(600));
     store.upsert_sessions(&[session("folded", &[&body])])?;
-    for query in ["CAFE", "cafe\u{301}"] {
+    for query in ["CAFE", "cafe\u{301}", "後"] {
         let hits = store.search_global(query, &SessionFilter::default(), None)?;
         assert_eq!(hits.len(), 1);
-        let snippet = &hits[0].snippet;
-        assert_eq!(snippet.chars().count(), 512);
-        assert!(snippet.contains(". x café"));
-        assert_eq!(snippet.split_once("café").unwrap().0.chars().count(), 255);
-    }
-    Ok(())
-}
-
-#[test]
-fn nul_snippet_centers_first_folded_match_and_prefers_literal_spelling() -> Result<()> {
-    let mut store = Store::open(":memory:")?;
-    let body = format!(
-        "anchor\0{}résumé{}RÉSUMÉ{}",
-        "🌏e\u{301}\0".repeat(400),
-        "間".repeat(600),
-        "後".repeat(600),
-    );
-    store.upsert_sessions(&[session("multiple", &[&body])])?;
-    for (query, expected) in [("resume anchor", "résumé"), ("RÉSUMÉ anchor", "RÉSUMÉ")] {
-        let hits = store.search_global(query, &SessionFilter::default(), None)?;
-        assert_eq!(hits.len(), 1);
-        let snippet = &hits[0].snippet;
-        assert_eq!(snippet.chars().count(), 512);
-        assert!(!snippet.contains('\0'));
-        assert_eq!(snippet.split_once(expected).unwrap().0.chars().count(), 255);
+        assert!(hits[0].snippet.contains("x café後"), "{query:?}");
     }
     Ok(())
 }

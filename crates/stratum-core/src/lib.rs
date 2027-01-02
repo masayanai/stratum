@@ -211,6 +211,8 @@ impl Store {
                     SELECT source_path FROM sessions WHERE source_kind='local');",
             )?;
         }
+        // This comes before the next scan replaces rows, which needs a sound index.
+        search::repair(&tx)?;
         if version < 4 {
             // Resolution needs the current schema, so it follows every migration.
             // Revisit captures already indexed before the corrected key existed.

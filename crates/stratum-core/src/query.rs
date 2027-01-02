@@ -173,9 +173,9 @@ impl Store {
         filter: &SessionFilter,
         limit: Option<u32>,
     ) -> Result<Vec<SearchHit>> {
-        let Some(first_word) = query.split_whitespace().next() else {
+        if query.trim().is_empty() {
             return Ok(vec![]);
-        };
+        }
         let terms = SearchTerms::parse(query)?;
         let mut args = Vec::new();
         let snippet = terms.snippet_sql(&mut args);
@@ -187,7 +187,7 @@ impl Store {
         args.push(filter.offset.unwrap_or(0).into());
         let mut stmt = self.db.prepare(&format!(
             "SELECT s.id,search.event_index,s.title,json_quote(s.harness),
-             CASE WHEN instr(search.body, char(0)) = 0 THEN {snippet} END,search.rowid
+             {snippet}
              FROM search JOIN sessions s ON s.id=search.session_id {sql}
              AND search.rowid > 0 AND {predicate} ORDER BY {order} LIMIT ? OFFSET ?"
         ))?;
@@ -198,10 +198,7 @@ impl Store {
                     event_index: row.get(1)?,
                     title: row.get(2)?,
                     harness: decode(row, 3)?,
-                    snippet: match row.get(4)? {
-                        Some(snippet) => snippet,
-                        None => terms.nul_snippet(&self.db, row.get(5)?, first_word)?,
-                    },
+                    snippet: row.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
