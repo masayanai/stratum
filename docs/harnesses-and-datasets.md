@@ -221,6 +221,7 @@ Regular expressions and a reader for shell words (`redact/shell.rs`) mask the fo
 
 - Environment/config assignments and CLI flags: `<prefix>_api_key`, `token` (`access_`/`refresh_`/`auth_`/`private_`), names ending in `password`/`passwd` (such as `PGPASSWORD`), `SSHPASS`, `MYSQL_PWD`, `secret`/`secret_key`/`secret_access_key`, `credential`/`credential_id`, `authorization` followed by `:` or `=`, and `--api-key`, `--password`, `--token`, `--secret`. The value is masked through the end of its shell word, across escaped spaces, joined quotes, `$'..'` strings and the escaped quotes of JSON inside other text.
 - Password arguments: `sshpass -p`, `-pVALUE` of `mysql`, `mariadb` and their tools, and `-u`/`-U`/`--user`/`--proxy-user` of `curl` when the value has a colon.
+- Additional argument forms of the names, flags and programs above.
 - `Bearer <token>` headers.
 - Cookies: every pair of a `Cookie` or `Set-Cookie` header, values assigned to names ending in `cookie`, the values of `--cookie` and of curl's `-b name=value`, and recorded headers with `"name": "Cookie"`. In curl commands, the value is masked through the end of its shell word, across escaped spaces, line breaks, joined quotes and `$'..'` strings.
 - Credentials in URLs: `user:password@` for any scheme, and `token@` for `http` and `https`. The scheme and host are kept.

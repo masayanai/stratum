@@ -56,11 +56,15 @@ fn configure(db: &Connection, reader: bool) -> Result<()> {
 }
 
 /// Upstream Stratum defined v5 and v6. This fork's own v5 and v6 became v7 and v8.
-const SCHEMA_VERSION: i64 = 14;
+///
+/// v15 changes no table. Builds up to v14 do not look at the masking revision. They would
+/// write rows back with their weaker masking, and only a new number keeps them out.
+const SCHEMA_VERSION: i64 = 15;
 
 /// Raise this when `redact` learns to mask more, so that every index rereads the
-/// local logs once. The masking rules are not part of the schema.
-const MASKING_REVISION: i64 = 3;
+/// local logs once. The masking rules are not part of the schema. A build refuses an
+/// index with a higher revision than its own, or it would undo that masking.
+const MASKING_REVISION: i64 = 4;
 
 fn supported_version(db: &Connection) -> Result<i64> {
     let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -68,6 +72,19 @@ fn supported_version(db: &Connection) -> Result<i64> {
         (0..=SCHEMA_VERSION).contains(&version),
         "unsupported index version {version}"
     );
+    let masked = db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='masking'")?
+        .exists([])?;
+    if masked {
+        let revision: i64 =
+            db.query_row("SELECT coalesce(max(revision),0) FROM masking", [], |row| {
+                row.get(0)
+            })?;
+        anyhow::ensure!(
+            revision <= MASKING_REVISION,
+            "a newer version of Stratum masked this index (revision {revision}), please update"
+        );
+    }
     Ok(version)
 }
 
@@ -267,9 +284,9 @@ mod migration_locks {
         let db = Connection::open_in_memory()?;
         // Do not let rusqlite's default timeout mask a missing or late setup.
         db.busy_timeout(Duration::ZERO)?;
-        db.execute_batch("PRAGMA user_version = 15; PRAGMA cache_size = -123;")?;
+        db.execute_batch("PRAGMA user_version = 16; PRAGMA cache_size = -123;")?;
         let error = configure(&db, false).unwrap_err();
-        assert_eq!(error.to_string(), "unsupported index version 15");
+        assert_eq!(error.to_string(), "unsupported index version 16");
         let timeout: u32 = db.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         let cache: i32 = db.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
         assert_eq!(timeout, 5000);
@@ -282,7 +299,7 @@ mod migration_locks {
         use std::sync::{mpsc, Barrier};
 
         let dir = tempfile::tempdir()?;
-        for version in [0, 15, -1] {
+        for version in [0, 16, -1] {
             let path = dir.path().join(format!("contended-{version}.db"));
             let mut writer = Connection::open(&path)?;
             writer.execute_batch(
@@ -330,7 +347,7 @@ mod migration_locks {
                 Ok(())
             })?;
             let actual: i32 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(actual, if version == 0 { 14 } else { version });
+            assert_eq!(actual, if version == 0 { 15 } else { version });
             if version != 0 {
                 let sql: String =
                     writer.query_one("SELECT sql FROM sqlite_schema", [], |r| r.get(0))?;
@@ -343,7 +360,7 @@ mod migration_locks {
     #[test]
     fn version_committed_after_preflight_prevents_wal_and_ddl() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [15, -1] {
+        for version in [16, -1] {
             let path = dir.path().join(format!("race-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             other.pragma_update(None, "user_version", version)?;
@@ -376,7 +393,7 @@ mod migration_locks {
     #[test]
     fn version_committed_after_wal_is_rejected_before_schema_ddl() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [15, -1] {
+        for version in [16, -1] {
             let path = dir.path().join(format!("after-wal-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             let schema = Store::prepare_schema(&mut db)?;
@@ -404,7 +421,7 @@ mod migration_locks {
     #[test]
     fn competing_writer_is_locked_out_until_wal_switch_finishes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        for version in [15, -1] {
+        for version in [16, -1] {
             let path = dir.path().join(format!("locked-{version}.db"));
             let (mut db, other) = preflight(&path)?;
             let mut switch = prepare_wal(&mut db)?.expect("rollback journal needs WAL");
@@ -517,7 +534,7 @@ fn migrates_populated_v0_in_place() -> Result<()> {
         let db = &store.db;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            14
+            15
         );
         assert_eq!(
             db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
@@ -693,6 +710,34 @@ fn indexes_masked_under_older_rules_are_masked_again() -> Result<()> {
     // The next start does not reread the log.
     drop(store);
     assert_ne!(stamp(&Store::open(&path)?)?, -1);
+    Ok(())
+}
+
+#[test]
+fn an_index_masked_under_newer_rules_is_refused_and_not_changed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("index.sqlite");
+    let store = Store::open(&path)?;
+    // Builds up to v14 compare only this number.
+    let version: i64 = store
+        .db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert!(version > 14);
+    store.db.execute(
+        "INSERT INTO masking(revision) VALUES(?)",
+        [MASKING_REVISION + 1],
+    )?;
+    store.db.execute_batch(
+        "INSERT INTO sources VALUES('/a.jsonl',7,1,8,1); PRAGMA wal_checkpoint(TRUNCATE);",
+    )?;
+    drop(store);
+    let original = std::fs::read(&path)?;
+    let error = Store::open(&path).err().expect("newer masking opened");
+    assert!(error.to_string().contains("newer version"), "{error}");
+    assert!(std::fs::read(&path)? == original, "index bytes changed");
+    assert!(Store::open_reader(&path).is_err());
+    Connection::open(&path)?.execute("DELETE FROM masking WHERE revision>?", [MASKING_REVISION])?;
+    Store::open(&path)?;
     Ok(())
 }
 

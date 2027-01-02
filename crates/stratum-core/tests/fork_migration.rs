@@ -64,7 +64,7 @@ fn schema(db: &Connection) -> Result<Vec<String>> {
 }
 
 #[test]
-fn every_layout_of_versions_4_to_14_reaches_the_same_schema() -> Result<()> {
+fn every_layout_of_versions_4_to_15_reaches_the_same_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(Store::open(&fresh)?);
@@ -73,7 +73,7 @@ fn every_layout_of_versions_4_to_14_reaches_the_same_schema() -> Result<()> {
     let version = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     };
-    assert_eq!(version(&fresh)?, 14);
+    assert_eq!(version(&fresh)?, 15);
 
     for (name, steps, number) in [
         ("v4", &[][..], 4),
@@ -93,7 +93,7 @@ fn every_layout_of_versions_4_to_14_reaches_the_same_schema() -> Result<()> {
         for _ in 0..2 {
             let store = Store::open(&path)?;
             let db = Connection::open(&path)?;
-            assert_eq!(version(&db)?, 14, "{name}");
+            assert_eq!(version(&db)?, 15, "{name}");
             assert_eq!(schema(&db)?, expected, "{name}");
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');")?;

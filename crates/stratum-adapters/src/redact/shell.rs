@@ -12,7 +12,7 @@ pub(super) const FIELD: &[u8] = b"&;";
 const ARGUMENT: &[u8] = b";&|<>()`";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Quote {
+pub(super) enum Quote {
     Single,
     /// The number of backslashes before the quotes. JSON inside text has at least one.
     Double(usize),
@@ -60,10 +60,20 @@ impl<'a> Words<'a> {
     /// The end of the word at `start`. It joins quoted parts, escaped characters and
     /// lines that end in a backslash. Where a quote is ambiguous, the longer word wins.
     pub(super) fn end(&mut self, start: usize, stops: &[u8]) -> usize {
+        self.word(start, stops, true, stops == ARGUMENT)
+    }
+
+    /// `first` is whether nothing but line breaks came so far. In a `command`, a quote
+    /// after other letters is no apostrophe.
+    pub(super) fn word(
+        &mut self,
+        start: usize,
+        stops: &[u8],
+        mut first: bool,
+        command: bool,
+    ) -> usize {
         let text = self.text;
         let mut at = start;
-        // Whether nothing but line breaks came so far.
-        let mut first = true;
         // The word is in JSON inside text, where quotes have this many backslashes.
         let mut level = None;
         // After an unquoted part, a quote is more likely an apostrophe, except in a command.
@@ -107,7 +117,7 @@ impl<'a> Words<'a> {
                     return at;
                 }
                 // `it's` in prose, unless the quote closes in the same line.
-                let contraction = stops != ARGUMENT
+                let contraction = !command
                     && quote == Quote::Single
                     && !first
                     && CONTRACTION.is_match(&text[inside..text.len().min(inside + 3)]);
@@ -115,7 +125,12 @@ impl<'a> Words<'a> {
                 match self.closing(inside, quote) {
                     Some(close)
                         if close.start <= line
-                            || (!plain || quote == Quote::Ansi) && !contraction =>
+                            || (!plain || quote == Quote::Ansi)
+                                && !contraction
+                                && (command
+                                    || first
+                                    || quote != Quote::Single
+                                    || !self.apostrophe(close.start)) =>
                     {
                         if let Quote::Double(slashes @ 1..) = quote {
                             level = Some(slashes);
@@ -194,6 +209,31 @@ impl<'a> Words<'a> {
         text.len()
     }
 
+    /// Whether a single quote looks like the apostrophe in `user's` or `users'`.
+    fn apostrophe(&self, at: usize) -> bool {
+        let letter = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+        letter(self.text.get(at + 1)) || at > 0 && matches!(self.text[at - 1], b's' | b'S')
+    }
+
+    /// The end of a value for `Opened`, and what has to follow the mask.
+    pub(super) fn end_inside(&mut self, start: usize, open: &Opened) -> Option<(usize, String)> {
+        let close = self.closing(start, open.quote)?;
+        if close.is_empty() || !open.lines && close.start > self.line(start) {
+            return None;
+        }
+        // In a command, brackets and commas are ordinary letters.
+        let joined = open.lines
+            && matches!(&self.text[close.end..], [a, b, ..]
+                if b",:{}[]".contains(a)
+                    && !b.is_ascii_whitespace()
+                    && (!b",\"'\\]})".contains(b) || *a == b':' && matches!(b, b'\'' | b'"')));
+        if !joined && !self.continues(close.end) {
+            return Some((close.start, String::new()));
+        }
+        let closing = String::from_utf8_lossy(&self.text[close.clone()]).into_owned();
+        Some((self.word(close.end, ARGUMENT, false, true), closing))
+    }
+
     /// Whether a word can go on at `at`, right after a quote.
     fn continues(&self, at: usize) -> bool {
         let rest = &self.text[at..];
@@ -214,6 +254,13 @@ impl<'a> Words<'a> {
     /// Whether `at` is in a string in double quotes, such as JSON.
     fn in_string(&mut self, at: usize) -> bool {
         self.open(at).odd[1]
+    }
+
+    /// How many strings in double quotes are around `at`, up to three.
+    pub(super) fn depth(&mut self, at: usize) -> u32 {
+        u32::from(self.in_string(at))
+            + u32::from(self.in_escaped(at, 1))
+            + u32::from(self.in_escaped(at, 3))
     }
 
     /// Whether a quote with this many backslashes is open within such a string.
@@ -369,6 +416,67 @@ impl<'a> Words<'a> {
     }
 }
 
+/// The quote that opens right before a name.
+pub(super) struct Opened {
+    quote: Quote,
+    /// Whether it can close on a later line.
+    lines: bool,
+}
+
+// Where a name belongs to a command.
+static TAKES_NAMES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\b(?:env|export|declare|typeset|local|readonly|setenv)\b[^\r\n;&|]*|(?:\s-[eDH]|--env|--build-arg|--header)[\s=]*)\z").unwrap()
+});
+// Where a quote begins other text.
+static STRING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\A|[:,\[{](?:\s|\\+[nrt])*|\s-[a-z]*c\s+(?:--\s+)?|\beval\s+)\z").unwrap()
+});
+fn tail(text: &str) -> &str {
+    &text[text.floor_char_boundary(text.len().saturating_sub(256))..]
+}
+
+/// Finds a quote that opens right before the name at `name`.
+pub(super) fn opened(input: &str, name: usize) -> Option<Opened> {
+    let before = tail(&input[..name]);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let before = before.trim_end_matches(part);
+    let (before, quote) = if let Some(before) = before.strip_suffix('\'') {
+        match before.strip_suffix('$') {
+            Some(before) => (before, Quote::Ansi),
+            None => (before, Quote::Single),
+        }
+    } else {
+        let outer = before.strip_suffix('"')?;
+        let before = outer.trim_end_matches('\\');
+        (before, Quote::Double(outer.len() - before.len()))
+    };
+    // A quote after a backslash, or one that is itself escaped, opens nothing.
+    let escaped = match quote {
+        Quote::Double(slashes) => slashes > 0 && slashes % 2 == 0,
+        _ => before.ends_with('\\'),
+    };
+    let before = before.trim_end_matches('$');
+    let lines = TAKES_NAMES.is_match(before);
+    let attached = before.ends_with(|c: char| c.is_alphanumeric()) && !lines;
+    (!escaped && !attached && !STRING.is_match(before)).then_some(Opened { quote, lines })
+}
+
+/// Whether the name is probably part of a command, where a quote is never an apostrophe.
+pub(super) fn in_command(input: &str, name: Range<usize>) -> bool {
+    let before = tail(&input[..name.start]);
+    let word = &input[name];
+    word.starts_with("--")
+        || before.ends_with("--")
+        || TAKES_NAMES.is_match(before.trim_end_matches(['"', '\'', '\\']))
+        || !word.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// The length of a whitespace character that is written as an escape.
+pub(super) fn escaped_space(text: &[u8]) -> Option<usize> {
+    let slashes = text.iter().take_while(|b| **b == b'\\').count();
+    (slashes > 0 && matches!(text.get(slashes), Some(b'n' | b'r' | b't'))).then_some(slashes + 1)
+}
+
 static CONTRACTION: LazyLock<bytes::Regex> =
     LazyLock::new(|| bytes::Regex::new(r"(?i-u)\A(?:[stmd]|re|ve|ll)(?:[^a-z0-9]|\z)").unwrap());
 
@@ -395,13 +503,25 @@ static COMMANDS: LazyLock<Regex> = LazyLock::new(|| {
 // `docker run --name mysql -p3306:3306` publishes a port.
 static CONTAINER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"--(?:name|hostname|network)(?:=|[\ \t]+)\\*["']?\z"#).unwrap());
-static PORTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A(?:[\d.]+:)?\d+:\d+\z").unwrap());
+pub(super) static PORTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A(?:[\d.]+:)?\d+:\d+\z").unwrap());
 
-// Only flags without a value can precede `u` in the same argument.
-static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)\A(?:-[0-46#aBfgGiIjJklLnNOpqRsSvZ]*[uU]|--(?:proxy-)?user(?:=|\z))(.*)\z")
+// Flags without a value can precede `u` in the same argument.
+pub(super) static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)\A(?:-[0-46#:aBfgGhiIjJklLMnNOpqRsSvVZ]*[uU]|--(?:proxy-)?user(?:=|\z))(.*)\z")
         .unwrap()
 });
+
+// Here `b` would take the `u` as its value, and the next word is probably a mistake. It is
+// hidden unless it is a URL.
+pub(super) static BUNDLED_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A-[0-46#:aBfgGhiIjJklLMnNOpqRsSvVZ]*b[a-zA-Z0-9#:]*[uU]\z").unwrap()
+});
+
+/// Whether this can be a user with a password and is no URL.
+pub(super) fn is_user(word: &str) -> bool {
+    word.contains(':') && !word.contains("://")
+}
 
 /// The passwords in the arguments of some programs.
 pub(super) fn arguments(input: &str, words: &mut Words) -> Vec<Range<usize>> {
@@ -453,6 +573,8 @@ fn collect(
         // The next argument holds a secret.
         let mut expected = false;
         let mut skipped = false;
+        // The same, but it can also be a URL.
+        let mut bundled = false;
         let mut next = words.next(command.get(2).unwrap().start());
         while let Some(start) = next.filter(|start| *start < range.end) {
             let mut end = words.end(start, ARGUMENT).min(range.end);
@@ -461,6 +583,7 @@ fn collect(
             }
             // A flag in JSON can end with an escaped space. A value may go on.
             if !expected
+                && !bundled
                 && !input[start..].starts_with(['\\', '"', '\'', '$'])
                 && words.in_string(start)
             {
@@ -491,6 +614,10 @@ fn collect(
                 }
                 continue;
             }
+            if std::mem::take(&mut bundled) && is_user(word) {
+                found.push(inside_json_quotes(input, start..end));
+                continue;
+            }
             let mut attached = None;
             match name.as_str() {
                 "curl" => {
@@ -501,6 +628,8 @@ fn collect(
                             .is_empty();
                         attached = (!expected && value.as_str().contains([':', '$']))
                             .then_some(flag + value.start());
+                    } else {
+                        bundled = BUNDLED_USER.is_match(bare.trim_end_matches(['\\', '"', '\'']));
                     }
                 }
                 "sshpass" => match bare.trim_end_matches(['\\', '"', '\'']) {
