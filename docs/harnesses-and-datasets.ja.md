@@ -230,6 +230,7 @@ Tauri IPC と CLI ブリッジは同じエクスポート処理を使う。既�
 
 - 設定代入と CLI オプション：`<prefix>_api_key`、`token`（`access_`、`refresh_`、`auth_`、`private_` 付きを含む）、`password` または `passwd` で終わる名前（`PGPASSWORD` など）、`SSHPASS`、`MYSQL_PWD`、`secret`、`secret_key`、`secret_access_key`、`credential`、`credential_id`、`authorization` に続く `:` または `=` の値、および `--api-key`、`--password`、`--token`、`--secret` の引数。エスケープされた空白、連結された引用符、`$'..'` 文字列、ほかのテキストに含まれる JSON のエスケープ済み引用符をまたいで、シェルの単語の終わりまで伏字化する。
 - パスワードを渡す引数：`sshpass -p`、`mysql`、`mariadb` とその関連ツールの `-pVALUE`、および値にコロンを含む curl の `-u`、`-U`、`--user`、`--proxy-user`。
+- 上記の名前、フラグ、プログラムの追加の引数形式。
 - `Bearer <token>` 形式の認証ヘッダ。
 - Cookie：`Cookie` と `Set-Cookie` ヘッダのすべての組、`cookie` で終わる名前への代入値、`--cookie` と curl の `-b name=value` の値、および `"name": "Cookie"` と記録されたヘッダの値。curl コマンドでは、エスケープされた空白、改行、連結された引用符、`$'..'` 文字列をまたいで、シェルの単語の終わりまで伏字化する。
 - URL 内の認証情報：すべてのスキームの `user:password@` と、`http` および `https` の `token@`。スキームとホストは残す。

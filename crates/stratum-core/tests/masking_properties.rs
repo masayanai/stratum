@@ -80,6 +80,8 @@ struct Case {
     blocks: Vec<Block>,
     /// The words of a command that a script of Codex ran without a shell.
     argv: Vec<String>,
+    /// The same as the input of a tool.
+    words: Vec<String>,
     /// Every part of the secret that is random. None of it may remain.
     secret: Vec<String>,
 }
@@ -91,6 +93,7 @@ impl Case {
             text,
             blocks,
             argv: vec![],
+            words: vec![],
             secret,
         }
     }
@@ -102,9 +105,13 @@ fn leaks(case: &Case) -> Result<Vec<String>> {
     let root = dir.path();
     let database = root.join("index.sqlite3");
     let mut store = Store::open(&database)?;
-    let logs: [(&dyn HarnessAdapter, PathBuf); 4] = [
+    let logs: [(&dyn HarnessAdapter, PathBuf); 5] = [
+        (
+            &Codex(root.into()),
+            compressed(codex(root, "packed", case)?)?,
+        ),
         (&ClaudeCode(root.into()), claude(root, case)?),
-        (&Codex(root.into()), codex(root, case)?),
+        (&Codex(root.into()), codex(root, "codex", case)?),
         (&PiAdapter, pi(root, case)?),
         (&Grok(root.into()), grok(root, case)?),
     ];
@@ -250,12 +257,24 @@ fn claude(root: &Path, case: &Case) -> Result<PathBuf> {
             json!([{"type": "tool_use", "id": "b", "name": "Note", "input": {"lines": [text]}}]),
         ),
         result("b", json!(text_blocks(case))),
+        row(
+            "assistant",
+            json!([{"type": "tool_use", "id": "c", "name": "Run", "input": {"argv": case.words}}]),
+        ),
         json!({"type": "custom-title", "sessionId": "claude", "customTitle": text}),
     ];
     write_log(root.join("projects/app/claude.jsonl"), &rows)
 }
 
-fn codex(root: &Path, case: &Case) -> Result<PathBuf> {
+/// Codex compresses logs that it no longer writes to.
+fn compressed(log: PathBuf) -> Result<PathBuf> {
+    let packed = log.with_extension("jsonl.zst");
+    fs::write(&packed, zstd::encode_all(&*fs::read(&log)?, 3)?)?;
+    fs::remove_file(log)?;
+    Ok(packed)
+}
+
+fn codex(root: &Path, id: &str, case: &Case) -> Result<PathBuf> {
     let text = &case.text;
     let item = |payload: Value| json!({"timestamp": "2026-01-02T00:00:00Z", "type": "response_item", "payload": payload});
     let ran = |id: &str, argv: Value| {
@@ -265,7 +284,7 @@ fn codex(root: &Path, case: &Case) -> Result<PathBuf> {
             "aggregated_output": text}}})
     };
     let rows = [
-        json!({"type": "session_meta", "payload": {"id": "codex", "cwd": "/work"}}),
+        json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work"}}),
         item(json!({"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": text}]})),
         item(json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": text}]})),
@@ -280,10 +299,14 @@ fn codex(root: &Path, case: &Case) -> Result<PathBuf> {
         ),
         item(json!({"type": "custom_tool_call_output", "call_id": "b",
             "output": text_blocks(case)})),
+        item(
+            json!({"type": "function_call", "call_id": "e", "name": "shell",
+            "arguments": json!({"command": case.words}).to_string()}),
+        ),
         ran("c", json!(["bash", "-lc", text])),
         ran("d", json!(case.argv)),
     ];
-    write_log(root.join("sessions/rollout-codex.jsonl"), &rows)
+    write_log(root.join(format!("sessions/rollout-{id}.jsonl")), &rows)
 }
 
 fn pi(root: &Path, case: &Case) -> Result<PathBuf> {
@@ -482,7 +505,9 @@ impl Place {
     }
 }
 
-const PREFIXES: [&str; 14] = [
+const PREFIXES: [&str; 16] = [
+    "sk_live_",
+    "rk_test_",
     "sk-proj-",
     "sk-",
     "rk-",
@@ -498,7 +523,8 @@ const PREFIXES: [&str; 14] = [
     "eyJ",
     "xai-",
 ];
-const TOKEN_FORMS: [&str; 7] = [
+const TOKEN_FORMS: [&str; 8] = [
+    "Authorization: token {}",
     r"a\ntoken={}",
     "export GITHUB_TOKEN={}",
     "OPENAI_API_KEY={}",
@@ -520,7 +546,10 @@ const PASSWORD_FORMS: [&str; 10] = [
     "PASSWD={}",
 ];
 /// Arguments of programs whose flags do not say that a password follows.
-const ARGUMENT_FORMS: [&str; 14] = [
+const ARGUMENT_FORMS: [&str; 17] = [
+    "curl -su user:{} https://example.com",
+    "curl -sMu user:{} https://example.com",
+    "curl -sbu user:{} https://example.com",
     "sshpass -p {} ssh user@host",
     "sshpass -v -p{} ssh user@host",
     "mysql -u root -p{} db",
@@ -573,13 +602,14 @@ fn prefixed(prefix: &str, parts: &[String]) -> (String, Vec<String>) {
 /// The lines of a private key, and the random part of them.
 fn key() -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
     (
-        select(vec!["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "]),
+        select(vec!["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED ", "PGP "]),
         vec("[A-Za-z0-9]{64}".no_shrink(), 1..6),
     )
         .prop_map(|(label, body)| {
-            let mut lines = vec![format!("-----BEGIN {label}PRIVATE KEY-----")];
+            let end = if label == "PGP " { " BLOCK" } else { "" };
+            let mut lines = vec![format!("-----BEGIN {label}PRIVATE KEY{end}-----")];
             lines.extend(body.iter().cloned());
-            lines.push(format!("-----END {label}PRIVATE KEY-----"));
+            lines.push(format!("-----END {label}PRIVATE KEY{end}-----"));
             (lines, body)
         })
 }
@@ -625,6 +655,7 @@ fn key_across_blocks() -> impl Strategy<Value = Case> {
                 text: format!("{KEPT}\n{key}\n{AFTER}"),
                 blocks,
                 argv: vec![],
+                words: vec![],
                 secret,
             }
         })
@@ -746,12 +777,7 @@ fn cookies() {
             !(*quotes == Quotes::Double && place.embedded())
         })
         .prop_flat_map(|(form, quotes, place)| {
-            let value = value(quotes)
-                // The cookie rule hides the rest of the text here, which leaks nothing.
-                .prop_filter("hides more", move |(_, value)| {
-                    !(place.embedded() && value.contains(r"\'"))
-                });
-            value.prop_map(move |(parts, value)| {
+            value(quotes).prop_map(move |(parts, value)| {
                 let text = fill(form, quotes, &format!("sid={value}"));
                 Case::new(place.put(&text), parts)
             })
@@ -815,6 +841,121 @@ fn passwords_in_the_words_of_a_command() {
                 case
             },
         ),
+    );
+}
+
+/// Additional argument forms, as text and as data.
+#[test]
+fn additional_argument_forms() {
+    let forms: Vec<&[&str]> = vec![
+        &["sshpass", "-p", "{}", "ssh", "host"],
+        &["/usr/bin/sshpass", "-p{}", "ssh", "host"],
+        &["docker", "exec", "db", "mysql", "-uroot", "-p{}", "db"],
+        &["curl", "-s", "-u", "user:{}", "https://example.com"],
+        &["curl", "-sbu", "user:{}", "https://example.com"],
+        &["curl", "--user=user:{}", "https://example.com"],
+        &["curl", "-b", "sid={}", "https://example.com"],
+        &["curl", "-H", "Cookie: sid={}", "https://example.com"],
+        &[
+            "curl",
+            "-H",
+            "Authorization: token {}",
+            "https://example.com",
+        ],
+        &["env", "PGPASSWORD={}", "psql"],
+        &["docker", "run", "-e", "API_TOKEN={}", "image"],
+        &["tool", "--token", "{}"],
+        &["tool", "--password={}", "run"],
+    ];
+    let separators = vec![
+        "-", " ", "; ", "'", "\"", "\\", "$", ", ", "\n", "' \"", "\", \"", "]",
+    ];
+    let notation = select(vec!["json", "spaced", "pretty", "single", "call"]);
+    check(
+        (
+            select(forms),
+            vec(part(), 2..4),
+            select(separators),
+            notation,
+            places(),
+        )
+            .prop_map(|(form, parts, separator, notation, place)| {
+                let value = parts.join(separator);
+                let words: Vec<_> = form.iter().map(|word| word.replace("{}", &value)).collect();
+                let quoted: Vec<_> = words.iter().map(|word| json!(word).to_string()).collect();
+                let text = match notation {
+                    "json" => format!("[{}]", quoted.join(",")),
+                    "spaced" => format!("run([{}])", quoted.join(", ")),
+                    "pretty" => format!("[\n  {}\n]", quoted.join(",\n  ")),
+                    "call" => format!("spawn({}, [{}])", quoted[0], quoted[1..].join(", ")),
+                    _ => {
+                        let quote = |word: &String| {
+                            let word = word.replace('\\', r"\\").replace('\'', r"\'");
+                            format!("'{}'", word.replace('\n', r"\n"))
+                        };
+                        let words: Vec<_> = words.iter().map(quote).collect();
+                        format!("[{}]", words.join(", "))
+                    }
+                };
+                let mut case = Case::new(place.put(&text), parts);
+                case.argv = words.clone();
+                case.words = words;
+                case
+            }),
+    );
+}
+
+/// More of the additional argument forms.
+#[test]
+fn more_additional_argument_forms() {
+    let forms = vec![
+        "env {} psql",
+        "env -i A=b {} psql",
+        "docker run -e {} image",
+        "docker run --env={} image",
+        "export {}",
+        "make {} all",
+    ];
+    let names = vec![
+        "PASSWORD=",
+        "DB_PASSWORD=",
+        "API_KEY=",
+        "GITHUB_TOKEN=",
+        "app.password=",
+    ];
+    let strategy = (
+        select(forms),
+        select(names),
+        select(QUOTES[1..].to_vec()),
+        places(),
+    )
+        .prop_flat_map(|(form, name, quotes, place)| {
+            value(quotes)
+                .prop_filter("known limit", move |(_, value)| {
+                    !(form.starts_with("make") && value.contains('\n'))
+                })
+                .prop_map(move |(parts, value)| {
+                    let text = form.replace("{}", &quotes.word(&format!("{name}{value}")));
+                    Case::new(place.put(&text), parts)
+                })
+        });
+    check(strategy);
+}
+
+/// Assigned values with an apostrophe or a quote inside.
+#[test]
+fn assigned_values_with_a_quote_inside() {
+    let forms = vec![
+        "TOKEN={}",
+        "export DB_PASSWORD={}",
+        "A=b GITHUB_TOKEN={} run",
+    ];
+    let letters = vec!["s", "t", "d", "m", "", "x"];
+    check(
+        (select(forms), select(letters), vec(part(), 3)).prop_map(|(form, letter, parts)| {
+            let value = format!("{}'{letter}\n{}\n'{}", parts[0], parts[1], parts[2]);
+            Case::new(Place::Line.put(&form.replace("{}", &value)), parts)
+        }),
     );
 }
 
