@@ -239,6 +239,7 @@ impl Store {
         configure(&db, true)?;
         // Keep the request snapshot deferred until the first application query.
         legacy::require_clean(&db)?;
+        search::require_repaired(&db)?;
         db.execute_batch("BEGIN DEFERRED")?;
         Ok(Self {
             db,

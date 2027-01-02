@@ -116,11 +116,32 @@ fn a_sound_index_only_loses_its_nuls() -> Result<()> {
     let path = dir.path().join("index.db");
     old_index(&path)?;
     assert_eq!(stored_nuls(&path)?, 1);
+    assert!(Store::open_reader(&path).is_err());
     let store = Store::open(&path)?;
+    Store::open_reader(&path)?;
     assert_eq!(stored_nuls(&path)?, 0);
     assert!(is_sound(&path)?);
     let hits = store.search_global("separator", &SessionFilter::default(), None)?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].snippet.trim(), "before after the separator");
+    Ok(())
+}
+
+#[test]
+fn the_check_of_the_whole_index_runs_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("index.db");
+    old_index(&path)?;
+    rebuild_like_older_sqlite(&path)?;
+    let broken = std::fs::read(&path)?;
+    drop(Store::open(&path)?);
+    assert!(is_sound(&path)?);
+    std::fs::write(&path, broken)?;
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE search_repairs (revision INTEGER PRIMARY KEY);
+         INSERT INTO search_repairs VALUES(1);",
+    )?;
+    drop(Store::open(&path)?);
+    assert!(!is_sound(&path)?);
     Ok(())
 }

@@ -90,6 +90,19 @@ fn combining_mark_routing_matches_the_bundled_tokenizer() -> Result<()> {
     Ok(())
 }
 
+/// Snippets rely on bodies without a NUL.
+pub(crate) fn require_repaired(db: &Connection) -> Result<()> {
+    ensure!(
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE name='search_repairs'")?
+            .exists([])?
+            && db
+                .prepare("SELECT 1 FROM search_repairs WHERE revision=?")?
+                .exists([REPAIR_REVISION])?,
+        "Open this index for writing once to repair its search before reading"
+    );
+    Ok(())
+}
+
 /// Whitespace-separated literals must all occur in the same indexed body.
 #[derive(Default)]
 pub(crate) struct SearchTerms<'a> {
