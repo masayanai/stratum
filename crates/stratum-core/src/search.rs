@@ -1,5 +1,64 @@
 use anyhow::{ensure, Result};
-use rusqlite::{types::Value, Connection, Row};
+use rusqlite::{types::Value, Connection, ErrorCode};
+use std::borrow::Cow;
+
+/// The text that `search` stores for a body, with each run of NULs as a space.
+///
+/// The trigram tokenizer of the bundled SQLite skips a NUL, but older versions stop
+/// there. FTS5 deletes a row by tokenizing its stored body again, so an index with a
+/// NUL is malformed to every version that disagrees with the one that wrote it. A
+/// `rebuild` by an older `sqlite3` then breaks the index for Stratum.
+pub(crate) fn indexable(body: &str) -> Cow<'_, str> {
+    if !body.contains('\0') {
+        return body.into();
+    }
+    // `snippet` looks back over blanks at every token, so a long run would be slow.
+    let mut text = String::with_capacity(body.len());
+    for part in body.split_inclusive('\0') {
+        let kept = part.trim_end_matches('\0');
+        text.push_str(kept);
+        if kept.len() < part.len() && (!kept.is_empty() || text.is_empty()) {
+            text.push(' ');
+        }
+    }
+    text.into()
+}
+
+/// Raise this to check `search` once more in every index.
+const REPAIR_REVISION: i64 = 1;
+
+/// Rebuild a malformed index once, and bring bodies stored before `indexable` in line.
+pub(crate) fn repair(db: &Connection) -> Result<()> {
+    if db.execute(
+        "INSERT OR IGNORE INTO search_repairs(revision) VALUES(?)",
+        [REPAIR_REVISION],
+    )? == 0
+    {
+        return Ok(());
+    }
+    match db.execute_batch("INSERT INTO search(search) VALUES('integrity-check');") {
+        Err(err) if err.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) => {
+            db.execute_batch("INSERT INTO search(search) VALUES('rebuild');")?;
+        }
+        result => result?,
+    }
+    // Replacing a row removes its old tokens, so this has to follow the rebuild.
+    let rows = db
+        .prepare("SELECT rowid FROM search WHERE instr(body, char(0)) > 0")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for rowid in rows {
+        let body: String =
+            db.query_row("SELECT body FROM search WHERE rowid=?", [rowid], |row| {
+                row.get(0)
+            })?;
+        db.execute(
+            "UPDATE search SET body=? WHERE rowid=?",
+            (indexable(&body), rowid),
+        )?;
+    }
+    Ok(())
+}
 
 // FTS5's unicode61 folding table maps these combining marks to zero with
 // remove_diacritics=1. Other marks (including Japanese dakuten) still count.
@@ -39,6 +98,19 @@ fn combining_mark_routing_matches_the_bundled_tokenizer() -> Result<()> {
     Ok(())
 }
 
+/// Snippets rely on bodies without a NUL.
+pub(crate) fn require_repaired(db: &Connection) -> Result<()> {
+    ensure!(
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE name='search_repairs'")?
+            .exists([])?
+            && db
+                .prepare("SELECT 1 FROM search_repairs WHERE revision=?")?
+                .exists([REPAIR_REVISION])?,
+        "Open this index for writing once to repair its search before reading"
+    );
+    Ok(())
+}
+
 /// Whitespace-separated literals must all occur in the same indexed body.
 #[derive(Default)]
 pub(crate) struct SearchTerms<'a> {
@@ -71,7 +143,6 @@ impl<'a> SearchTerms<'a> {
             args.push(self.phrases.join(" AND ").into());
         }
         for word in &self.short {
-            // instr uses explicit lengths, including after embedded NULs.
             // Skip copying the body for terms unaffected by ASCII folding.
             predicates.push(if word.bytes().any(|b| b.is_ascii_alphabetic()) {
                 "instr(lower(search.body), ?) > 0"
@@ -97,216 +168,6 @@ impl<'a> SearchTerms<'a> {
             "substr(search.body, max(1, instr(lower(search.body), ?) - 255), 512)"
         } else {
             "substr(snippet(search,0,'','','…',64),1,512)"
-        }
-    }
-
-    // Both SQLite text substr and FTS snippets can truncate context at NUL.
-    // Read just these rows after pagination, borrowing the body so the sort
-    // and the result page never buffer full tool outputs.
-    pub(crate) fn nul_snippet(
-        &self,
-        db: &Connection,
-        rowid: i64,
-        first_word: &str,
-    ) -> rusqlite::Result<String> {
-        let extract = |row: &Row<'_>| {
-            let position: usize = row.get(1)?;
-            Ok(row
-                .get_ref(0)?
-                .as_str()?
-                .chars()
-                .skip(position.saturating_sub(256))
-                .take(512)
-                .map(|c| if c == '\0' { ' ' } else { c })
-                .collect())
-        };
-        if let Some(word) = self.short.first() {
-            return db
-                .prepare_cached(
-                    "SELECT body, instr(lower(body), lower(?)) FROM search WHERE rowid=?",
-                )?
-                .query_row((word, rowid), extract);
-        }
-        // Keep literal matches preferred. A folded match needs the original
-        // FTS position: snippet() can start at a sentence and truncate at NUL.
-        let phrase = self.phrases.first().ok_or(rusqlite::Error::InvalidQuery)?;
-        fts_position::register(db)?;
-        db.prepare_cached(
-            "SELECT body, coalesce(nullif(instr(lower(body), lower(?)), 0),
-                     stratum_match_position(search))
-             FROM search WHERE rowid=? AND search MATCH ?",
-        )?
-        .query_row((first_word, rowid, phrase), extract)
-    }
-}
-
-// SQLite's offsets() only supports FTS3/4. FTS5 exposes phrase positions in
-// tokens, so ask the same tokenizer for the corresponding original byte range.
-// This accounts for skipped NULs and combining marks without copying the body.
-mod fts_position {
-    use rusqlite::{ffi, Connection, Error, Result};
-    use std::{
-        ffi::{c_char, c_int, c_void},
-        ptr,
-    };
-
-    pub(super) fn register(db: &Connection) -> Result<()> {
-        const NAME: &std::ffi::CStr = c"stratum_match_position";
-        let check = |rc| match rc {
-            ffi::SQLITE_OK => Ok(()),
-            _ => Err(Error::SqliteFailure(ffi::Error::new(rc), None)),
-        };
-        // SAFETY: This module owns the connection-local marker. SQLite writes
-        // its FTS5 API pointer synchronously, and the statement is finalized
-        // before the bound stack slot goes out of scope.
-        unsafe {
-            if db.get_clientdata::<bool, _>(NAME)?.is_some() {
-                return Ok(());
-            }
-            let mut api: *mut ffi::fts5_api = ptr::null_mut();
-            let mut stmt = ptr::null_mut();
-            check(ffi::sqlite3_prepare_v2(
-                db.handle(),
-                c"SELECT fts5(?)".as_ptr(),
-                -1,
-                &mut stmt,
-                ptr::null_mut(),
-            ))?;
-            let rc = ffi::sqlite3_bind_pointer(
-                stmt,
-                1,
-                ptr::from_mut(&mut api).cast(),
-                c"fts5_api_ptr".as_ptr(),
-                None,
-            );
-            let rc = if rc == ffi::SQLITE_OK {
-                ffi::sqlite3_step(stmt)
-            } else {
-                rc
-            };
-            ffi::sqlite3_finalize(stmt);
-            if rc != ffi::SQLITE_ROW {
-                return Err(Error::SqliteFailure(ffi::Error::new(rc), None));
-            }
-            let create = api
-                .as_ref()
-                .and_then(|a| a.xCreateFunction)
-                .ok_or(Error::InvalidQuery)?;
-            check(create(
-                api,
-                NAME.as_ptr(),
-                ptr::null_mut(),
-                Some(match_position),
-                None,
-            ))?;
-            db.set_clientdata(NAME, Some(true))?;
-        }
-        Ok(())
-    }
-
-    struct Match {
-        remaining: c_int,
-        start: c_int,
-        end: c_int,
-    }
-
-    unsafe extern "C" fn token(
-        data: *mut c_void,
-        flags: c_int,
-        _: *const c_char,
-        _: c_int,
-        start: c_int,
-        end: c_int,
-    ) -> c_int {
-        // SAFETY: xTokenize only calls us synchronously with the Match below.
-        let target = unsafe { &mut *data.cast::<Match>() };
-        if flags & ffi::FTS5_TOKEN_COLOCATED != 0 {
-            return ffi::SQLITE_OK;
-        }
-        if target.remaining > 0 {
-            target.remaining -= 1;
-            return ffi::SQLITE_OK;
-        }
-        target.start = start;
-        target.end = end;
-        ffi::SQLITE_DONE
-    }
-
-    // Validate both byte boundaries and use the same 1-based character
-    // position as instr(). The row reader checks the rest of the body's UTF-8.
-    fn position(body: &[u8], start: c_int, end: c_int) -> Option<c_int> {
-        if start < 0 || start >= end {
-            return None;
-        }
-        let through_token = std::str::from_utf8(body.get(..end as usize)?).ok()?;
-        let prefix = through_token.get(..start as usize)?;
-        c_int::try_from(prefix.chars().count() + 1).ok()
-    }
-
-    #[test]
-    fn checks_token_bounds_and_utf8() {
-        let body = "🌏\0café".as_bytes();
-        assert_eq!(position(body, 5, 10), Some(3));
-        for (start, end) in [(-1, 5), (1, 5), (5, 5), (6, 5), (5, 9), (5, 11)] {
-            assert_eq!(position(body, start, end), None);
-        }
-        assert_eq!(position(b"\xffabc", 1, 4), None);
-    }
-
-    unsafe extern "C" fn match_position(
-        api: *const ffi::Fts5ExtensionApi,
-        fts: *mut ffi::Fts5Context,
-        ctx: *mut ffi::sqlite3_context,
-        _: c_int,
-        _: *mut *mut ffi::sqlite3_value,
-    ) {
-        // SAFETY: FTS5 supplies the API and both contexts for this invocation.
-        // xColumnText's buffer and our callback state live through xTokenize.
-        unsafe {
-            let api = &*api;
-            let (Some(first), Some(column), Some(tokenize)) =
-                (api.xPhraseFirst, api.xColumnText, api.xTokenize)
-            else {
-                return ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_ERROR);
-            };
-            let mut iter = std::mem::MaybeUninit::uninit();
-            let (mut col, mut pos) = (-1, -1);
-            let rc = first(fts, 0, iter.as_mut_ptr(), &mut col, &mut pos);
-            if rc != ffi::SQLITE_OK {
-                return ffi::sqlite3_result_error_code(ctx, rc);
-            }
-            if col != 0 || pos < 0 {
-                return ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_CORRUPT);
-            }
-            let (mut text, mut len) = (ptr::null(), 0);
-            let rc = column(fts, col, &mut text, &mut len);
-            if rc != ffi::SQLITE_OK {
-                return ffi::sqlite3_result_error_code(ctx, rc);
-            }
-            if text.is_null() || len <= pos {
-                return ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_CORRUPT);
-            }
-            let mut target = Match {
-                remaining: pos,
-                start: -1,
-                end: -1,
-            };
-            let rc = tokenize(
-                fts,
-                text,
-                len,
-                ptr::from_mut(&mut target).cast(),
-                Some(token),
-            );
-            if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_DONE {
-                return ffi::sqlite3_result_error_code(ctx, rc);
-            }
-            // xColumnText supplies exactly len bytes, including embedded NULs.
-            let body = std::slice::from_raw_parts(text.cast::<u8>(), len as usize);
-            match position(body, target.start, target.end) {
-                Some(pos) => ffi::sqlite3_result_int(ctx, pos),
-                None => ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_CORRUPT),
-            }
         }
     }
 }

@@ -64,6 +64,9 @@ CREATE TRIGGER IF NOT EXISTS remove_event_search AFTER DELETE ON events BEGIN
     DELETE FROM search WHERE rowid = old.pk;
 END;
 
+-- Which repairs of `search` this index has had. See `search::repair`.
+CREATE TABLE IF NOT EXISTS search_repairs (revision INTEGER PRIMARY KEY);
+
 -- Only candidate spawning calls are stored. A result can arrive on a later append.
 CREATE TABLE IF NOT EXISTS invocations (
     parent_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

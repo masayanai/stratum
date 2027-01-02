@@ -1,4 +1,4 @@
-use crate::{profiles, Store};
+use crate::{profiles, search::indexable, Store};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
 use std::{borrow::Cow, collections::HashMap};
@@ -192,7 +192,7 @@ pub(super) fn write_contents(
         summary.dataset_name.as_deref().unwrap_or_default(),
     ]
     .join("\n");
-    search.execute(params![-pk, metadata, id, 0])?;
+    search.execute(params![-pk, indexable(&metadata), id, 0])?;
 
     let mut payloads = HashMap::new();
     for payload in &session.payloads {
@@ -246,7 +246,7 @@ pub(super) fn write_contents(
             serde_json::to_writer(&mut encoded, &payload)?;
             insert_payload.execute(params![key, std::str::from_utf8(&encoded)?])?;
         }
-        search.execute(params![key, body, id, event.index])?;
+        search.execute(params![key, indexable(&body), id, event.index])?;
     }
     drop((body, encoded));
     ensure!(payloads.is_empty(), "payload without matching event");
