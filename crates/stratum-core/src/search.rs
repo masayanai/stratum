@@ -2,18 +2,26 @@ use anyhow::{ensure, Result};
 use rusqlite::{types::Value, Connection, ErrorCode};
 use std::borrow::Cow;
 
-/// The text that `search` stores for a body, with each NUL as a space.
+/// The text that `search` stores for a body, with each run of NULs as a space.
 ///
 /// The trigram tokenizer of the bundled SQLite skips a NUL, but older versions stop
 /// there. FTS5 deletes a row by tokenizing its stored body again, so an index with a
 /// NUL is malformed to every version that disagrees with the one that wrote it. A
 /// `rebuild` by an older `sqlite3` then breaks the index for Stratum.
 pub(crate) fn indexable(body: &str) -> Cow<'_, str> {
-    if body.contains('\0') {
-        body.replace('\0', " ").into()
-    } else {
-        body.into()
+    if !body.contains('\0') {
+        return body.into();
     }
+    // `snippet` looks back over blanks at every token, so a long run would be slow.
+    let mut text = String::with_capacity(body.len());
+    for part in body.split_inclusive('\0') {
+        let kept = part.trim_end_matches('\0');
+        text.push_str(kept);
+        if kept.len() < part.len() && (!kept.is_empty() || text.is_empty()) {
+            text.push(' ');
+        }
+    }
+    text.into()
 }
 
 /// Raise this to check `search` once more in every index.

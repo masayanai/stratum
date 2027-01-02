@@ -127,7 +127,7 @@ fn embedded_nul_preserves_literal_matches_positions_and_pages() -> Result<()> {
         let hits = reader.search_global(query, &SessionFilter::default(), None)?;
         let sample = hits.iter().find(|hit| hit.session_id == "codex:a").unwrap();
         assert!(
-            sample.snippet.contains("界  検証 XY e\u{301}x anchor café"),
+            sample.snippet.contains("界 検証 XY e\u{301}x anchor café"),
             "{query:?}"
         );
     }
@@ -155,7 +155,7 @@ fn embedded_nul_preserves_literal_matches_positions_and_pages() -> Result<()> {
             assert_eq!(hits[0].session_id, format!("codex:{name}"));
             let snippet = &hits[0].snippet;
             assert_eq!(snippet.chars().count(), 512);
-            assert!(snippet.contains("界  検証 XY e\u{301}x anchor"));
+            assert!(snippet.contains("界 検証 XY e\u{301}x anchor"));
             assert_eq!(snippet.split_once(literal).unwrap().0.chars().count(), 255);
         }
     }

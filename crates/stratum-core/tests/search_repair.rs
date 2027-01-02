@@ -6,7 +6,7 @@ use std::path::Path;
 use stratum_core::Store;
 use stratum_types::*;
 
-const BODY: &str = "before\0after the separator";
+const BODY: &str = "before\0\0after the separator";
 
 fn session(name: &str, content: &str) -> ParsedSession {
     let mut session =
