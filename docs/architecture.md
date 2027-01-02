@@ -62,8 +62,8 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 | `session_analytics` | Precomputed `profile` (`SessionProfile`) and `insights` (`TrajectoryInsights`) keyed by `sessions(pk)`, with partial index `pending_profiles` (`WHERE profile IS NULL`) for incremental migration backfill. |
 | `database_cursors` | Per-session `(updated_ms, fingerprint)` revision cursors keyed by `sessions(pk)` for incremental SQLite sources (`opencode.db`). |
 | `masking` | Which revisions of the masking rules this index was opened with (`revision`). When the rules cover more, all local logs are reread once, whatever the schema version. Rows whose log no longer exists keep their old text. |
-| `search_repairs` | Which repairs of `search` this index has had (`revision`). See below. |
 | `hf_redactions` | Schema v6 cleanup queue (`session_pk`, `old_id`, `new_id`). Every legacy destination is reserved during preflight. A nonempty queue blocks readers; each row disappears only after its cleaned session commits. |
+| `search_repairs` | Which repairs of `search` this index has had (`revision`). See below. |
 
 ### In-Place Migrations (v0 to v14)
 
@@ -84,11 +84,11 @@ Connection memory is explicitly bounded so concurrent UI reads do not accumulate
 13. **v12 -> v13**: Lets `rollout_path` ignore the `.zst` ending of a compressed Codex log, so that a printed path still finds it, and rereads the Codex logs once for the commands that scripts run. Sessions whose log files no longer exist stay as they are.
 14. **v13 -> v14**: Rereads the logs of sessions that mention the shared launcher of agent-harness once. The tables do not change.
 
-Whatever the schema version, the first launch also checks `search` once, before any log is reread. FTS5 deletes a row by tokenizing its stored body again. The bundled SQLite skips a NUL in a body, while older versions such as 3.46.1 stop at it, so an index with such rows is malformed to one of them, and a `rebuild` by the system `sqlite3` breaks it for Stratum. The repair rebuilds a malformed index with the bundled SQLite and then replaces each stored NUL with a space. `search_repairs` records it. Events and payloads keep their NULs.
-
 Earlier builds of this fork used the numbers 5 and 6 for the changes that are now v7 and v8. From v5 on, each step therefore checks whether its result already exists in the index and not only the version number. An index from such a build gets trigram search and the Hugging Face cleanup, and keeps its launch data.
 
 After the schema transaction commits, cleanup resumes in transactions of up to 16 sessions. Each rewrite loads the complete session, remaps old lineage keys, redacts summaries, events, lazy payloads and raw JSON, restores clipped text before scrubbing, then rebuilds bounded previews, FTS rows and cached analytics under the reserved v2 identity. Incoming and outgoing lineage references move with renamed IDs. Readers are refused until the queue is empty, so interrupted upgrades resume without exposing partially cleaned legacy data.
+
+Whatever the schema version, the first launch also checks `search` once, before any log is reread. FTS5 deletes a row by tokenizing its stored body again. The bundled SQLite skips a NUL in a body, while older versions such as 3.46.1 stop at it, so an index with such rows is malformed to one of them, and a `rebuild` by the system `sqlite3` breaks it for Stratum. The repair rebuilds a malformed index with the bundled SQLite and then replaces each stored NUL with a space. `search_repairs` records it. Events and payloads keep their NULs.
 
 ### Private Index Files and Single-Instance Lifetime
 
